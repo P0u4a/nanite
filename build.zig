@@ -1,0 +1,73 @@
+const std = @import("std");
+
+pub const Arch = enum { gemma4, lfm3 };
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.option(
+        std.lang.Optimize,
+        "optimize",
+        "Prioritize performance, safety, or binary size (default: small)",
+    ) orelse .small;
+    const arch = b.option(
+        Arch,
+        "arch",
+        "Target model architecture compiled into nanite (default: gemma4)",
+    ) orelse .gemma4;
+
+    const gguf_common = b.createModule(.{
+        .root_source_file = b.path("src/gguf_common.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const wire = b.createModule(.{
+        .root_source_file = b.path("src/wire.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const metal4_common = b.createModule(.{
+        .root_source_file = b.path("src/metal4_common.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const arch_mod = b.createModule(.{
+        .root_source_file = b.path(switch (arch) {
+            .gemma4 => "src/arch/gemma4/arch.zig",
+            .lfm3 => "src/arch/lfm3/arch.zig",
+        }),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    arch_mod.addImport("gguf_common", gguf_common);
+    arch_mod.addImport("wire", wire);
+    arch_mod.addImport("metal4_common", metal4_common);
+
+    const exe = b.addExecutable(.{
+        .name = "nanite",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .single_threaded = true,
+            .strip = optimize != .debug,
+            .unwind_tables = if (optimize == .debug) .sync else .none,
+        }),
+    });
+
+    exe.root_module.addImport("arch", arch_mod);
+    exe.root_module.linkFramework("Metal", .{});
+    exe.root_module.linkFramework("Foundation", .{});
+    exe.root_module.linkSystemLibrary("objc", .{});
+
+    b.installArtifact(exe);
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+
+    const run_step = b.step("run", "Run nanite");
+    run_step.dependOn(&run_cmd.step);
+}
