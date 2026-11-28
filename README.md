@@ -1,49 +1,68 @@
 # Nanite
 
-Nanite is a small, single-worker inference server for Apple Silicon and Metal 4. It serves text, reasoning, and tool calls over **NNT1** on `127.0.0.1`. There is no HTTP endpoint.
+Nanite is a fast and tiny inference server for running local models with as little runtime overhead as possible. Currently performance is tuned for Apple M3/M4 devices. It supports models in `GGUF` format.
 
-## Supported models (more to come)
+### Supported Models (more to come)
 
-Each build targets one checkpoint layout:
+- Gemma 4 E4B
+- LFM 3 1.7B
 
-| Build option | Supported GGUF | Model context (prompt + completion) |
-| --- | --- | ---: |
-| `-Darch=gemma4` (default) | [`google/gemma-4-E4B-it-qat-q4_0-gguf`](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf) / `gemma-4-E4B_q4_0-it.gguf` | 131,072 tokens |
-| `-Darch=lfm3` | [`LiquidAI/LFM3-1.7B-GGUF`](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) / `LFM3-1.7B-QAD-Q4_0.gguf` | 262,144 tokens |
+## Performance
 
-## Build and run
+![benchmarks](./gemma4_e4b_benchmarks.png)
 
-Use Zig 0.17 and a macOS release with Metal 4.
+## Build & Run
 
 ```sh
-zig build -Darch=lfm3
-MODEL=$(hf download LiquidAI/LFM3-1.7B-GGUF LFM3-1.7B-QAD-Q4_0.gguf)
-./zig-out/bin/nanite serve --model "$MODEL" --max-seq 262144 --port 8080
-./zig-out/bin/nanite client --port 8080 'What is 19 * 23?'
+# Build (requires Zig 0.17 and macOS with Metal 4)
+zig build
+
+# Run end-to-end verification & performance benchmark (thinking, tool call, prefix cache reuse)
+./zig-out/bin/nanite bench
+
+# Start the inference server (default port 8080, default 8192 context)
+./zig-out/bin/nanite serve
+
+# Query over the NNT1 binary wire protocol
+./zig-out/bin/nanite client --port 8080 "Explain how gated short convolutions work in 3 bullet points."
 ```
 
-Without `--model`, Nanite looks for the matching checkpoint under `~/.cache/huggingface/hub`. An explicit missing path is an error. The loader checks the architecture, model metadata, and ordered tensor names/shapes/types and extents before dispatching Metal. Arbitrary quantizations, reordered tensor layouts, and multimodal projectors are not supported.
+Gemma is the default build; use `zig build -Darch=lfm3` for LFM 3. Nanite looks for the matching GGUF in the local Hugging Face cache, or you can pass `--model /path/to/model.gguf`. Use `--max-seq` to configure context within the model's supported limit.
 
-The default context is 8,192 tokens. Larger contexts require more KV memory (LFM3 allocates about 3 GiB of KV/state at 256K). Long cold prefill is expensive, even when the full context fits. Use the same system prompt, tools, and unchanged conversation prefix across turns to reuse model state.
+## Architecture
 
-## Connecting a client
+Model architecture is determined at compile time. The engine embeds Metal kernels directly into the binary. There are no application heap allocators.
 
-Use the built-in `nanite client` for a quick text query, or speak NNT1 directly using the protocol below. Nanite parses tool-call frames; the client is responsible for validating calls and executing tools, managing conversation history, and compacting the transcript.
+### Keeping Runtime Overhead Under 1 MB
 
-One request may be in flight per connection. Idle connections do not occupy the inference worker; active requests are serialized. Closing the connection cancels server work at a decode step or prefill chunk boundary. The server does not promise tenant isolation and should not be exposed to an untrusted network. Partial requests have a 5-second read deadline, blocked writes have a 2-second socket timeout, and idle connections expire after 5 minutes.
+The build checks that permanent application-owned state and GPU scratch stay under 1 MB, excluding model weights, KV and recurrent state, driver allocations, and temporary buffers.
 
-## Inference and memory
+- The GGUF file is memory-mapped once and exposed directly to Metal, so the GPU reads weights without a copy.
+- Decode reuses a single shared GPU scratch buffer. The Zig compiler plans the layout and emits the same offsets for Zig and Metal.
 
-- Weights are memory-mapped into a Metal buffer without copying. The tokenizers reference strings directly in the mapped GGUF and use packed lookup tables.
-- Model-specific kernels implement chunked prefill, grouped-query and sliding-window attention, LFM3 short convolutions, double-buffered decode, and exact on-device top-k sampling (up to 64).
-- One live KV sequence and its checkpoints are reused across requests with matching prefixes. A bounded index stores 128-bit BLAKE3 fingerprints of 256-token blocks, exact recent token IDs, and checkpoint fingerprints. The index and the last-64 repetition history work across the entire configured context.
-- Permanent application-owned overhead is compile-time checked to remain **under 1,000,000 bytes** for both engines: about **940 KiB for Gemma** and **930 KiB for LFM3** including serving bookkeeping. This is the static state and permanent GPU scratch, not process RSS; it excludes model weights, KV/recurrent state and checkpoints, driver/runtime allocations, and transient scratch.
-- [`src/arena.zig`](src/arena.zig) places aligned scratch regions at compile time with deterministic first-fit and explicit dispatch lifetimes. Zig allocations and embedded Metal source use the same offsets. The build checks the tuned layout; no allocator or planner runs during inference. This covers engine scratch and prefill layouts, not GGUF weights, context-sized KV, or Metal threadgroup-local memory.
-- The receive buffer and parsed request views are demand-paged and unmapped after tokenization. The rendered-token workspace is unmapped after prefill. Temporary GPU scratch is also released before decode. There is no application heap allocator. A full-sized request can temporarily exceed 1 MB, even excluding KV.
+#### Ephemeral Prefill Scratch
 
-## NNT1 wire protocol
+Multi-token prefill temporarily maps a dedicated GPU scratch buffer and unmaps it before decode. Request and tokenization buffers are also temporary.
 
-Integers and floats are little-endian. A `24`-byte header is followed by `payload_bytes`:
+### Zero-Copy Tokenizer
+
+Nanite leaves token strings in the memory-mapped GGUF file and stores only two static lookup tables:
+
+- **Anchor Table:** Records offsets at regular intervals. Decoding a token walks the length-prefixed entries from the nearest anchor.
+- **Bit-Packed Hash Table:** Stores token IDs and hash tags in a compact lookup table for encoding.
+
+### GPU Memory Alignment & Metal 4 Execution
+
+- **Single-Buffer Model Layout:** Nanite binds the entire model as one Metal buffer and accesses weight tensors by offset.
+- **Pre-Built Resource Tables:** Nanite prepares per-layer GPU argument tables and registers permanent buffers at startup.
+- **Double-Buffered Asynchronous Decode:** The CPU prepares the next command buffer while the GPU computes the current token.
+- **On-GPU Exact Top-K Sampling:** The GPU selects the next token without copying the full logits array back to the CPU.
+
+### Binary Wire Format (`NNT1`)
+
+Nanite listens on `127.0.0.1` and accepts NNT1 only. A connection can carry multiple sequential requests. Closing it cancels the active request at the next prefill chunk or decode step.
+
+**Request (`Client -> Server`):** A fixed **24-byte little-endian header** followed by length-prefixed binary records:
 
 ```text
 Header        magic[4]="NNT\x01", payload_bytes:u32, max_tokens:u32,
@@ -56,34 +75,26 @@ ToolCall      name_len:u16, n_params:u16, name, Parameter[n_params]
 Parameter     key_len:u16, value_len:u32, key, value
 ```
 
-- Roles: `0` system, `1` user, `2` assistant, `3` tool, `4` raw. Content and values are UTF-8; tool names and top-level parameter names use 1–256 ASCII letters, digits, `_`, `-`, or `.`. Raw mode is for trusted preformatted prompts. Tool schemas guide generation; the server does not constrain sampling to a schema.
-- Flags: `0x01` enable thinking; `0x02` preserve thinking; `0x04` reset prefix cache; `0x08` count rendered tokens without GPU execution or changing the cache; `0x10` use extended message count and result references; `0x20` use model-native argument replay; `0x40` query server capabilities.
-- Legacy messages use `n_msgs` and zero `extended_n_msgs` and `tool_ref`. Extended messages set `n_msgs=0`; `tool_ref` is a 1-based index into the request's flattened `ToolCall` records. A result references a call on the preceding assistant turn; explicit duplicates are rejected. LFM3 requires one result per call in a referenced group and renders them in call order. In legacy mode results are positional. Clients using opaque call IDs must map them to these indices.
-- `max_tokens=0` allows up to 512 tokens or the remaining capacity, whichever is smaller. `top_k=0` selects the engine default; `top_k=1` or `temp=0` gives greedy sampling. `repeat_penalty=0` means disabled.
-- At most 8,192 messages (255 with the legacy header), 256 tool definitions, 8,192 historical calls, and 32,768 historical arguments per request. Payload limit is `16 * configured_context + 65536` bytes. The model's context is counting tokens, not bytes.
-- With `0x20`, Gemma arguments use native literals with `<|"|>` delimiters and may contain arrays and nested objects. The quote frame disambiguates native quotes from text. Without this flag, Gemma's historical argument values are treated as strings. LFM3 parameters are text, with JSON for structured values; the client uses the tool schema to interpret them.
+- Roles: `0` system, `1` user, `2` assistant, `3` tool, `4` raw. Content and values are UTF-8; tool and parameter names use 1–256 ASCII letters, digits, `_`, `-`, or `.`.
+- Flags: `0x01` enable thinking; `0x02` preserve thinking; `0x04` reset cache; `0x08` count rendered tokens without generating; `0x10` use extended message counts and tool references; `0x20` use model-native arguments; `0x40` query capabilities.
+- Without `0x10`, use `n_msgs` and zero `extended_n_msgs` and `tool_ref`; results are positional. With it, set `n_msgs=0` and give each result a 1-based reference into the request's flattened tool calls. LFM 3 requires a result for every call in a referenced group.
+- A capability query sends only the header with flag `0x40`, `n_msgs=0`, and `payload_bytes=0`. `max_tokens=0` for a generation request allows up to 512 tokens or the remaining context, whichever is smaller.
 
-Response frames use `kind:u8, reserved:u8=0, length:u16, payload[length]`:
+**Response (`Server -> Client`):** Tokens stream in frames with a **4-byte header**:
+
+```text
+[4 B Frame Header]  kind (uint8) | reserved (0) | length (uint16 LE)
+[length B Payload]  raw bytes
+```
 
 | Kind | Frame | Payload |
 | --- | --- | --- |
 | `0x01` / `0x02` | `think_delta` / `text_delta` | UTF-8 text |
-| `0x03` / `0x04` / `0x05` | `tool_call_start` / `tool_param_start` / `tool_param_delta` | UTF-8 function name, parameter key, or value fragment |
+| `0x03` / `0x04` / `0x05` | `tool_call_start` / `tool_param_start` / `tool_param_delta` | Function name, parameter key, or value fragment |
 | `0x06` / `0x07` | `tool_param_end` / `tool_call_end` | Empty |
 | `0x08` | `done` | `prompt_tokens:u32, cached_tokens:u32, generated_tokens:u32, stop_reason:u32, prefill_ns:u64, decode_ns:u64` |
-| `0x09` | `tool_param_quote` | Empty; Gemma delimiter when flag `0x20` is set |
+| `0x09` | `tool_param_quote` | Empty; marks a Gemma native string delimiter when `0x20` is set |
 | `0x0a` | `info` | Six `u32`s: architecture (`1` Gemma, `2` LFM3), configured context, model context, payload limit, message limit, tool limit |
-| `0xff` | `err` | Named error as UTF-8 |
+| `0xff` | `err` | Error name |
 
-`done` reasons: `0` EOS, `1` token limit, `2` complete tool call(s), `3` malformed or incomplete tool call (discard the call stream), `4` count only. A completed call does not require an additional EOS token. A capability query sends only the header with the `0x40` flag and both lengths zero; `info` is terminal. `err` is terminal; a request with an unread payload (e.g. exceeding the byte limit) also closes the connection. Keep the connection open in both directions through the terminal frame. Up to 16 connections and 10,000 requests per connection are supported.
-
-## Verification
-
-```sh
-zig build test                                      # arena, wire, prefix, and parser unit tests
-./zig-out/bin/nanite bench --model "$MODEL"         # asserts a tool call and prints prefix reuse
-./zig-out/bin/nanite check --model "$MODEL"         # CPU vs GPU top-64 audit and greedy smoke tests
-node tests/integration.mjs ./zig-out/bin/nanite --model "$MODEL" --context 262144
-```
-
-The integration test uses Node.js 18+ with no external packages. It checks the exact prompt limit, runs real prefill beyond 3K, compares warm and cold results, exercises typed tool round-trips and stop reasons, and tests disconnect cancellation. Pass `--full-prefill` to also generate a token at the final position of the entire context; this can take a long time on a cold cache. An optional `--llama-completion PATH --model FILE` checks a greedy raw completion against a llama.cpp build that supports the checkpoint.
+`done` reasons: `0` EOS, `1` token limit, `2` complete tool calls, `3` malformed or incomplete tool call (discard the call stream), `4` count only. `done`, `info`, and `err` end the request. Clients validate and execute tool calls; Nanite does not execute tools.
