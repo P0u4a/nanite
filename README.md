@@ -2,7 +2,7 @@
 
 Nanite is a fast and tiny (zero-heap-allocation) inference server for running local models with as little runtime overhead as possible. Currently performance is tuned for Apple M3/M4 devices. It supports models in `GGUF` format.
 
-### Supported Models
+### Supported Models (more to come)
 
 - Gemma 4 E4B
 - LFM 3 1.7B
