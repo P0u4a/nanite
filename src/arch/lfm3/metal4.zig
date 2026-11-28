@@ -4,7 +4,7 @@ const c = std.c;
 const gguf = @import("gguf.zig");
 const m4 = @import("metal4_common");
 
-const RAW_MSL: [:0]const u8 = @embedFile("kernels.metal");
+const arena = m4.arena;
 
 const Id = m4.Id;
 const MTLCreateSystemDefaultDevice = m4.MTLCreateSystemDefaultDevice;
@@ -33,11 +33,6 @@ pub const PREFILL_MAX_B: usize = 32;
 pub const EPH_MAX_B: usize = 256;
 pub const EPH_THRESHOLD_B: usize = 64;
 pub const MAX_CHUNKS_PER_CB: usize = 5;
-
-// Unified Scratch Buffer Layout: 4,096 B ctrl/layer_ids/chunk_ctrls + 131,072 B res + 131,072 B norm + 262,144 B work = 516.0 KiB
-pub const SCRATCH_BYTES: usize = 4096 + 131072 + 131072 + 262144;
-pub const LAYER_IDS_OFFSET: usize = 2256; // 24 * 16-byte aligned u32 constants = 384 B [2256..2640)
-pub const CHUNK_CTRL_OFFSET: usize = 2640; // 2 banks * 5 * 144-byte aligned ChunkCtrl = 1,440 B [2640..4080)
 
 // Recurrent ShortConv State Size: 13 layers x 6 taps x 2048 floats = 638,976 B (624 KB)
 pub const CONV_STATE_FLOATS: usize = gguf.N_CONV_LAYERS * gguf.CONV_STATE_LEN * gguf.D_MODEL;
@@ -79,13 +74,53 @@ pub const ChunkCtrl = extern struct {
     eph_info: u32 = 0,
 };
 
+const control = arena.control(@sizeOf(KernelCtrl), gguf.N_LAYERS, MAX_CHUNKS_PER_CB, @sizeOf(ChunkCtrl), 16, 4096);
+const LAYER_IDS_OFFSET = control.offsets[1];
+const CHUNK_CTRL_OFFSET = control.offsets[2];
+const half_row = gguf.D_MODEL * @sizeOf(f16);
+const batch_plane = PREFILL_MAX_B * half_row;
+const layer_work = 2 * batch_plane; // two static prefill planes; also contains Q8_0 FFN intermediate
+// Phase 0: decode and static-prefill layer work. Phase 1: LM head + sampler.
+const work = arena.plan(&.{
+    .{ .bytes = layer_work, .first = 0, .last = 0 },
+    .{ .bytes = arena.candidate_bytes, .first = 1, .last = 1 },
+    .{ .bytes = half_row, .first = 1, .last = 1, .floor = layer_work - 8192 },
+}, 4096);
+const scratch = arena.plan(&.{
+    .{ .bytes = control.bytes },
+    .{ .bytes = batch_plane },
+    .{ .bytes = batch_plane },
+    .{ .bytes = work.bytes },
+}, 4096);
+pub const SCRATCH_BYTES = scratch.bytes;
+const sxh = scratch.offsets[3] + work.offsets[2];
+const eph = arena.plan(&.{
+    .{ .bytes = half_row }, // residual
+    .{ .bytes = half_row }, // norm / attention
+    .{ .bytes = @max(3 * half_row, gguf.D_FFN * @sizeOf(f16)) },
+    .{ .bytes = half_row }, // FFN output
+}, 16);
+const RAW_MSL: [:0]const u8 = arena.msl(.{
+    .OFF_RES = scratch.offsets[1],
+    .OFF_NORM = scratch.offsets[2],
+    .OFF_WORK = scratch.offsets[3],
+    .OFF_LM_SXH = sxh,
+    .STATIC_CONV_PLANE = batch_plane,
+    .EPH_HEADER = arena.eph_header,
+    .EPH_TOKEN_SLOT = arena.eph_token_slot,
+    .EPH_RES = eph.offsets[0],
+    .EPH_NORM = eph.offsets[1],
+    .EPH_WORK = eph.offsets[2],
+    .EPH_FF = eph.offsets[3],
+}) ++ @embedFile("kernels.metal");
+
 comptime {
-    if (@sizeOf(KernelCtrl) != 2248) @compileError("KernelCtrl ABI size mismatch with kernels.metal");
-    if (@sizeOf(KernelCtrl) > LAYER_IDS_OFFSET) @compileError("KernelCtrl overlaps layer_ids");
-    if (@sizeOf(ChunkCtrl) != 144) @compileError("ChunkCtrl ABI size mismatch");
-    if (CHUNK_CTRL_OFFSET + 2 * MAX_CHUNKS_PER_CB * @sizeOf(ChunkCtrl) > 4096) @compileError("ChunkCtrl overflows 4096B ctrl page");
-    // Exact zero-shadowing Top-K: 256 TGs x 64 TopKPair (8 B) = 131,072 B must fit inside [OFF_WORK..OFF_LM_SXH) = 253,952 B
-    if (256 * 64 * 8 > (520192 - 266240)) @compileError("Exact Top-K candidate buffer overflows OFF_WORK");
+    if (@sizeOf(KernelCtrl) != 2248 or @sizeOf(ChunkCtrl) != 144) @compileError("Metal control ABI size changed");
+    if (EPH_MAX_B * @sizeOf(u32) != arena.eph_token_slot) @compileError("ephemeral token bank size mismatch");
+    if (PREFILL_MAX_B * (gguf.D_FFN / 32) * 34 > layer_work) @compileError("Q8_0 FFN exceeds LFM layer scratch");
+    if (LAYER_IDS_OFFSET != 2256 or CHUNK_CTRL_OFFSET != 2640 or !std.mem.eql(usize, &scratch.offsets, &.{ 0, 4096, 135168, 266240 }) or
+        sxh != 520192 or SCRATCH_BYTES != 528384 or !std.mem.eql(usize, &eph.offsets, &.{ 0, 4096, 8192, 23552 }) or eph.bytes != 27648)
+        @compileError("LFM arena changed: audit the dispatch lifetimes and rerun performance tests");
 }
 
 pub const ConvCheckpoint = struct {
@@ -295,7 +330,7 @@ pub const Metal4Engine = struct {
         self.conv_mtl_buf = msg2(Id, dev, "newBufferWithLength:options:", self.conv_total_bytes, MTLResourceStorageModeShared) orelse return error.ConvAllocFailed;
 
         const raw_scratch = msg0([*]align(16) u8, self.scratch_mtl_buf, "contents");
-        @memset(raw_scratch[0..4096], 0);
+        @memset(raw_scratch[0..control.bytes], 0);
         self.scratch_ptr = raw_scratch;
         self.ctrl = @ptrCast(raw_scratch);
         self.chunk_ctrls = @ptrCast(@alignCast(raw_scratch + CHUNK_CTRL_OFFSET));
@@ -479,7 +514,7 @@ pub const Metal4Engine = struct {
     pub fn acquireEphemeralScratch(self: *Metal4Engine, total_uncached: usize) bool {
         if (self.eph_buf != null) self.releaseEphemeralScratch();
         const b_cap: usize = @min((total_uncached + 31) & ~@as(usize, 31), EPH_MAX_B);
-        const raw_bytes: usize = 4096 + b_cap * 27648;
+        const raw_bytes = arena.eph_header + b_cap * eph.bytes;
         const map_bytes: usize = (raw_bytes + 16383) & ~@as(usize, 16383);
 
         const raw = c.mmap(
@@ -621,13 +656,17 @@ pub const Metal4Engine = struct {
         return target_val;
     }
 
+    fn writePrefillTokens(self: *Metal4Engine, slot: usize, base_pos: u32, toks: []const u32) void {
+        const dst: [*]u32 = @ptrCast(@alignCast(self.eph_ptr.? + slot * arena.eph_token_slot));
+        for (toks, 0..) |tok, i| {
+            dst[i] = tok;
+            self.recordToken(base_pos + @as(u32, @intCast(i)), tok);
+        }
+    }
+
     pub fn prefillEphAsync(self: *Metal4Engine, slot: usize, base_pos: u32, toks: []const u32) u64 {
         std.debug.assert(toks.len >= 1 and toks.len <= @as(usize, self.eph_b_stride));
-        const dst_toks: [*]u32 = @ptrCast(@alignCast(self.eph_ptr.? + slot * 1024));
-        for (0..toks.len) |i| {
-            dst_toks[i] = toks[i];
-            self.recordToken(base_pos + @as(u32, @intCast(i)), toks[i]);
-        }
+        self.writePrefillTokens(slot, base_pos, toks);
         self.chunk_ctrls[slot][0].base_pos = base_pos;
         self.chunk_ctrls[slot][0].batch_len = @intCast(toks.len);
         self.chunk_ctrls[slot][0].sample_last = 0;
@@ -645,11 +684,7 @@ pub const Metal4Engine = struct {
         repeat_penalty: f32,
     ) u32 {
         std.debug.assert(toks.len >= 1 and toks.len <= @as(usize, self.eph_b_stride));
-        const dst_toks: [*]u32 = @ptrCast(@alignCast(self.eph_ptr.? + slot * 1024));
-        for (0..toks.len) |i| {
-            dst_toks[i] = toks[i];
-            self.recordToken(base_pos + @as(u32, @intCast(i)), toks[i]);
-        }
+        self.writePrefillTokens(slot, base_pos, toks);
         self.chunk_ctrls[slot][0].base_pos = base_pos;
         self.chunk_ctrls[slot][0].batch_len = @intCast(toks.len);
         self.chunk_ctrls[slot][0].sample_last = 1;
@@ -890,6 +925,10 @@ pub const Metal4Engine = struct {
         return target_val;
     }
 
+    pub fn discardPreEncodedDecode(self: *Metal4Engine, slot: usize) void {
+        m4.discardCommandBuffer(self.device, &self.cmd_bufs[slot]);
+    }
+
     pub fn waitDecode(self: *Metal4Engine, target_val: u64) u32 {
         assert(target_val > 0);
         self.waitEvent(target_val);
@@ -906,8 +945,8 @@ pub const Metal4Engine = struct {
 
     pub fn auditLastTopK(self: *const Metal4Engine) m4.sampling_audit.Result {
         const k: usize = if (self.ctrl.temp <= 1e-6) 1 else self.ctrl.top_k;
-        const sx: *const [gguf.D_MODEL]f16 = @ptrCast(@alignCast(self.scratch_ptr + 520192));
-        const cands: [*]const m4.sampling_audit.Pair = @ptrCast(@alignCast(self.scratch_ptr + 266240));
+        const sx: *const [gguf.D_MODEL]f16 = @ptrCast(@alignCast(self.scratch_ptr + sxh));
+        const cands: [*]const m4.sampling_audit.Pair = @ptrCast(@alignCast(self.scratch_ptr + scratch.offsets[3]));
         return m4.sampling_audit.compare(gguf.D_MODEL, self.gguf_ptr + self.ctrl.tok_embd_off, gguf.N_VOCAB_ACTIVE, sx, cands[0 .. 256 * k], k, self.ctrl.out_token, 0, self.ctrl.repeat_penalty, self.ctrl.recent_tokens[0..self.ctrl.n_recent]);
     }
 };

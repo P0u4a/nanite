@@ -28,6 +28,19 @@ The default context is 8,192 tokens. Larger contexts require more KV memory (LFM
 
 ## Using Nanite from an agent harness
 
+### Pi (native NNT1)
+
+Start Nanite, then load [`clients/pi/index.ts`](clients/pi/index.ts) in Pi 1.7+:
+
+```sh
+NANITE_PORT=8080 pi -e ./clients/pi/index.ts --model nanite/lfm3-1.7b --thinking low
+# For the Gemma build: --model nanite/gemma4-e4b
+```
+
+No credentials, Python process, HTTP bridge, or extra npm dependencies. Pi discovers the running model and context from Nanite, streams text and reasoning, validates complete tool calls, replays tool results, and closes the TCP request on cancellation. Pi owns tool execution and compaction. Thinking is on/off at the wire level; selecting a non-off Pi level enables it, but does not set a separate thinking budget. Start Nanite before selecting the model, or use `/reload` after switching server models. For automatic loading, place the entire `clients/pi/` directory under `~/.pi/agent/extensions/nanite/`.
+
+### Python
+
 [`clients/nnt1.py`](clients/nnt1.py) is a Python 3.10+ provider client. It supports capability discovery, exact rendered prompt counting, streaming text/reasoning callbacks, cancellation, and typed tool call replay. Install `jsonschema` for tool calls (`python3 -m pip install -r clients/requirements.txt`). The client validates model calls and exposes them only after the terminal frame; the harness still owns tool execution, permissions, retries, and transcript compaction.
 
 ```python
@@ -60,6 +73,7 @@ One request may be in flight per connection. Idle connections do not occupy the 
 - Model-specific kernels implement chunked prefill, grouped-query and sliding-window attention, LFM3 short convolutions, double-buffered decode, and exact on-device top-k sampling (up to 64).
 - One live KV sequence and its checkpoints are reused across requests with matching prefixes. A bounded index stores 128-bit BLAKE3 fingerprints of 256-token blocks, exact recent token IDs, and checkpoint fingerprints. The index and the last-64 repetition history work across the entire configured context.
 - Permanent application-owned overhead is compile-time checked to remain **under 1,000,000 bytes** for both engines: about **940 KiB for Gemma** and **930 KiB for LFM3** including serving bookkeeping. This is the static state and permanent GPU scratch, not process RSS; it excludes model weights, KV/recurrent state and checkpoints, driver/runtime allocations, and transient scratch.
+- [`src/arena.zig`](src/arena.zig) places aligned scratch regions at compile time with deterministic first-fit and explicit dispatch lifetimes. Zig allocations and embedded Metal source use the same offsets. The build checks the tuned layout; no allocator or planner runs during inference. This covers engine scratch and prefill layouts, not GGUF weights, context-sized KV, or Metal threadgroup-local memory.
 - The receive buffer and parsed request views are demand-paged and unmapped after tokenization. The rendered-token workspace is unmapped after prefill. Temporary GPU scratch is also released before decode. There is no application heap allocator. A full-sized request can temporarily exceed 1 MB, even excluding KV.
 
 ## NNT1 wire protocol
@@ -101,10 +115,12 @@ Response frames use `kind:u8, reserved:u8=0, length:u16, payload[length]`:
 ## Verification
 
 ```sh
-zig build test                                      # wire, prefix, and parser unit tests
+zig build test                                      # arena, wire, prefix, and parser unit tests
 ./zig-out/bin/nanite bench --model "$MODEL"         # asserts a tool call and prints prefix reuse
 ./zig-out/bin/nanite check --model "$MODEL"         # CPU vs GPU top-64 audit and greedy smoke tests
 python3 tests/integration.py ./zig-out/bin/nanite --model "$MODEL" --context 262144
 ```
+
+For a real Pi tool loop and before/after comparison, see the [Pi benchmark](tests/PI_BENCHMARK.md).
 
 The integration test checks the exact prompt limit, runs real prefill beyond 3K, compares warm and cold results, exercises typed tool round-trips and stop reasons, and tests disconnect cancellation. Pass `--full-prefill` to also generate a token at the final position of the entire context; this can take a long time on a cold cache. An optional `--llama-completion PATH --model FILE` checks a greedy raw completion against a llama.cpp build that supports the checkpoint.

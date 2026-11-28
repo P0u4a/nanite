@@ -91,7 +91,7 @@ pub fn build(b: *std.Build) void {
         module.addImport("gguf_common", gguf_common);
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
     }
-    for ([_][]const u8{ "src/wire.zig", "src/prefix.zig" }) |path| {
+    for ([_][]const u8{ "src/wire.zig", "src/prefix.zig", "src/arena.zig" }) |path| {
         const module = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = .debug });
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
     }

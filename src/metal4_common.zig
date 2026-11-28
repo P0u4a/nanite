@@ -1,5 +1,6 @@
 const std = @import("std");
 pub const sampling_audit = @import("sampling_audit.zig");
+pub const arena = @import("arena.zig");
 
 pub const Id = ?*anyopaque;
 pub const Sel = ?*anyopaque;
@@ -27,6 +28,14 @@ pub const MTL4VisibilityOptionDevice: usize = 1 << 0;
 pub const MTL4VisibilityOptionResourceAlias: usize = 1 << 1;
 
 /// Always-on control-plane assertion (remains active in ReleaseSmall/ReleaseFast).
+/// An ended but unsubmitted Metal 4 command buffer still owns allocator
+/// storage. Release it before the next reset of its allocator. Only needed
+/// when EOS/cancellation leaves a speculative CPU encoding unused.
+pub fn discardCommandBuffer(device: Id, buffer: *Id) void {
+    msg0(void, buffer.*, "release");
+    buffer.* = msg0(Id, device, "newCommandBuffer") orelse @panic("could not replace unused Metal command buffer");
+}
+
 pub inline fn assert(ok: bool) void {
     if (!ok) {
         @branchHint(.cold);

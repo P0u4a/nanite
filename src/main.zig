@@ -492,6 +492,8 @@ fn runDecodeLoop(
     var gen_count: u32 = 1;
     var stop_reason: wire.Stop = .length;
     errdefer g_slab.engine.resetCache();
+    var unused_slot: ?usize = null;
+    defer if (unused_slot) |slot| g_slab.engine.discardPreEncodedDecode(slot);
     try checkCancelled(socket);
 
     const t_start = nowNs();
@@ -511,7 +513,10 @@ fn runDecodeLoop(
         while (gen_count < max_gen) {
             const next_slot = slot ^ 1;
             const has_more = (gen_count + 1 < max_gen);
-            if (has_more) g_slab.engine.preEncodeDecode(next_slot, cur_pos + 1);
+            if (has_more) {
+                g_slab.engine.preEncodeDecode(next_slot, cur_pos + 1);
+                unused_slot = next_slot;
+            }
 
             const next_tok = g_slab.engine.waitDecode(ev);
             cur_pos += 1;
@@ -527,6 +532,7 @@ fn runDecodeLoop(
                     top_k,
                     rep_pen,
                 );
+                unused_slot = null;
                 slot = next_slot;
                 _ = parser.feedToken(&g_slab.tokenizer, next_tok, emit_ctx, emit_fn);
                 cur_tok = next_tok;

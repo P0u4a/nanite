@@ -71,6 +71,13 @@ def test_tools(client):
 
 
 def test_server(client, port):
+    # EOS can leave a CPU-preencoded decode command unsubmitted. Re-entering
+    # multi-chunk prefill must not reset its Metal allocator while it owns storage.
+    greeting = client.complete([Message("user", "Reply with a short greeting.")], max_tokens=32, thinking=False)
+    assert greeting.stats.finish_reason == "stop", greeting
+    prompt = [Message("user", "x " * 1024 + "\nReply with hello.")]
+    cold = client.complete(prompt, max_tokens=2, thinking=False, reset_cache=True)
+    assert cold.stats.prompt_tokens > 1024
     # A second connection progresses while the first is idle.
     with Nanite(port, timeout=3) as other:
         assert other.count([Message("user", "Hi")]) > 0
