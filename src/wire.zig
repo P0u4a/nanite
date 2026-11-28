@@ -316,6 +316,26 @@ test "UTF-8 stream retains all four emoji bytes across separate chunks" {
     try std.testing.expect(decoder.invalid);
 }
 
+test "extended requests accept more than 255 messages and borrow their content" {
+    const count = 300;
+    const text_len = 64;
+    var payload: [4 + count * (12 + text_len)]u8 = @splat(0);
+    std.mem.writeInt(u16, payload[2..4], count, .little);
+    for (0..count) |i| {
+        const record = payload[4 + i * (12 + text_len) ..][0 .. 12 + text_len];
+        record[0] = @backingInt(Role.user);
+        std.mem.writeInt(u32, record[4..8], text_len, .little);
+        @memset(record[12..], 'x');
+    }
+    const hdr: RequestHeader = .{ .magic = MAGIC, .payload_bytes = payload.len, .max_tokens = 0, .temp = 0, .repeat_penalty = 0, .top_k = 0, .flags = FLAG_EXTENDED_MESSAGES, .n_msgs = 0 };
+    var msgs: [count]MessageView = undefined;
+    var out = ParsedRequest{ .hdr = hdr, .msgs = &msgs };
+    try ParsedRequest.parseZeroCopy(hdr, &payload, &out);
+    try std.testing.expectEqual(@as(usize, count), out.n_msgs);
+    try std.testing.expectEqual(@as(usize, text_len), out.msgs[count - 1].content.len);
+    try std.testing.expect(out.msgs[count - 1].content.ptr == payload[payload.len - text_len ..].ptr);
+}
+
 test "extended tool result references associate out of order and reject duplicates" {
     const hdr: RequestHeader = .{ .magic = MAGIC, .payload_bytes = 0, .max_tokens = 0, .temp = 0, .repeat_penalty = 0, .top_k = 0, .flags = FLAG_EXTENDED_MESSAGES, .n_msgs = 0 };
     var payload = [_]u8{
