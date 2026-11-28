@@ -17,7 +17,8 @@ Nanite is a fast and tiny inference server for running local models with as litt
 # Build (requires Zig 0.17 and macOS with Metal 4)
 zig build
 
-# Run end-to-end verification & performance benchmark (thinking, tool call, prefix cache reuse)
+# Run the Zig tests and inference benchmark
+zig build test
 ./zig-out/bin/nanite bench
 
 # Start the inference server (default port 8080, default 8192 context)
@@ -42,7 +43,7 @@ The build checks that permanent application-owned state and GPU scratch stay und
 
 #### Ephemeral Prefill Scratch
 
-Multi-token prefill temporarily maps a dedicated GPU scratch buffer and unmaps it before decode. Request and tokenization buffers are also temporary.
+Long-context (without prefix cache) prefill temporarily maps a dedicated GPU scratch buffer and unmaps it before decode. Request and tokenization buffers are also temporary.
 
 ### Zero-Copy Tokenizer
 
@@ -87,14 +88,14 @@ Parameter     key_len:u16, value_len:u32, key, value
 [length B Payload]  raw bytes
 ```
 
-| Kind | Frame | Payload |
-| --- | --- | --- |
-| `0x01` / `0x02` | `think_delta` / `text_delta` | UTF-8 text |
-| `0x03` / `0x04` / `0x05` | `tool_call_start` / `tool_param_start` / `tool_param_delta` | Function name, parameter key, or value fragment |
-| `0x06` / `0x07` | `tool_param_end` / `tool_call_end` | Empty |
-| `0x08` | `done` | `prompt_tokens:u32, cached_tokens:u32, generated_tokens:u32, stop_reason:u32, prefill_ns:u64, decode_ns:u64` |
-| `0x09` | `tool_param_quote` | Empty; marks a Gemma native string delimiter when `0x20` is set |
-| `0x0a` | `info` | Six `u32`s: architecture (`1` Gemma, `2` LFM3), configured context, model context, payload limit, message limit, tool limit |
-| `0xff` | `err` | Error name |
+| Kind                     | Frame                                                       | Payload                                                                                                                     |
+| ------------------------ | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `0x01` / `0x02`          | `think_delta` / `text_delta`                                | UTF-8 text                                                                                                                  |
+| `0x03` / `0x04` / `0x05` | `tool_call_start` / `tool_param_start` / `tool_param_delta` | Function name, parameter key, or value fragment                                                                             |
+| `0x06` / `0x07`          | `tool_param_end` / `tool_call_end`                          | Empty                                                                                                                       |
+| `0x08`                   | `done`                                                      | `prompt_tokens:u32, cached_tokens:u32, generated_tokens:u32, stop_reason:u32, prefill_ns:u64, decode_ns:u64`                |
+| `0x09`                   | `tool_param_quote`                                          | Empty; marks a Gemma native string delimiter when `0x20` is set                                                             |
+| `0x0a`                   | `info`                                                      | Six `u32`s: architecture (`1` Gemma, `2` LFM3), configured context, model context, payload limit, message limit, tool limit |
+| `0xff`                   | `err`                                                       | Error name                                                                                                                  |
 
 `done` reasons: `0` EOS, `1` token limit, `2` complete tool calls, `3` malformed or incomplete tool call (discard the call stream), `4` count only. `done`, `info`, and `err` end the request. Clients validate and execute tool calls; Nanite does not execute tools.
