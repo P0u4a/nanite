@@ -26,46 +26,11 @@ Without `--model`, Nanite looks for the matching checkpoint under `~/.cache/hugg
 
 The default context is 8,192 tokens. Larger contexts require more KV memory (LFM3 allocates about 3 GiB of KV/state at 256K). Long cold prefill is expensive, even when the full context fits. Use the same system prompt, tools, and unchanged conversation prefix across turns to reuse model state.
 
-## Using Nanite from an agent harness
+## Connecting a client
 
-### Pi (native NNT1)
+Use the built-in `nanite client` for a quick text query, or speak NNT1 directly using the protocol below. Nanite parses tool-call frames; the client is responsible for validating calls and executing tools, managing conversation history, and compacting the transcript.
 
-Start Nanite, then load [`clients/pi/index.ts`](clients/pi/index.ts) in Pi 1.7+:
-
-```sh
-NANITE_PORT=8080 pi -e ./clients/pi/index.ts --model nanite/lfm3-1.7b --thinking low
-# For the Gemma build: --model nanite/gemma4-e4b
-```
-
-No credentials, Python process, HTTP bridge, or extra npm dependencies. Pi discovers the running model and context from Nanite, streams text and reasoning, validates complete tool calls, replays tool results, and closes the TCP request on cancellation. Pi owns tool execution and compaction. Thinking is on/off at the wire level; selecting a non-off Pi level enables it, but does not set a separate thinking budget. Start Nanite before selecting the model, or use `/reload` after switching server models. For automatic loading, place the entire `clients/pi/` directory under `~/.pi/agent/extensions/nanite/`.
-
-### Python
-
-[`clients/nnt1.py`](clients/nnt1.py) is a Python 3.10+ provider client. It supports capability discovery, exact rendered prompt counting, streaming text/reasoning callbacks, cancellation, and typed tool call replay. Install `jsonschema` for tool calls (`python3 -m pip install -r clients/requirements.txt`). The client validates model calls and exposes them only after the terminal frame; the harness still owns tool execution, permissions, retries, and transcript compaction.
-
-```python
-# PYTHONPATH=clients python3 your_agent.py
-from nnt1 import Message, Nanite, Tool
-
-lookup = Tool("lookup_color", "Look up a label's color.", {
-    "type": "object", "properties": {"label": {"type": "string"}},
-    "required": ["label"], "additionalProperties": False,
-})
-history = [Message("user", "Use lookup_color to find the color of label demo.")]
-with Nanite() as model:
-    budget_left = model.info.context - model.count(history, [lookup])
-    if budget_left == 0:
-        raise ValueError("Compact the transcript before continuing")
-    first = model.complete(history, [lookup], max_tokens=min(512, budget_left))
-    if first.message.tool_calls:
-        history.append(first.message)
-        for call in first.message.tool_calls:
-            # Replace this mock result with your harness's approved tool execution.
-            history.append(Message("tool", '{"color":"blue"}', tool_call_id=call.id))
-        print(model.complete(history, [lookup]).message.content)
-```
-
-One request may be in flight per connection. Idle connections do not occupy the inference worker; active requests are serialized. `cancel()` closes the connection and stops server work at a decode step or prefill chunk boundary. Reconnect for the next turn. The server does not promise tenant isolation and should not be exposed to an untrusted network. Partial requests have a 5-second read deadline, blocked writes have a 2-second socket timeout, and idle connections expire after 5 minutes.
+One request may be in flight per connection. Idle connections do not occupy the inference worker; active requests are serialized. Closing the connection cancels server work at a decode step or prefill chunk boundary. The server does not promise tenant isolation and should not be exposed to an untrusted network. Partial requests have a 5-second read deadline, blocked writes have a 2-second socket timeout, and idle connections expire after 5 minutes.
 
 ## Inference and memory
 
@@ -93,7 +58,7 @@ Parameter     key_len:u16, value_len:u32, key, value
 
 - Roles: `0` system, `1` user, `2` assistant, `3` tool, `4` raw. Content and values are UTF-8; tool names and top-level parameter names use 1–256 ASCII letters, digits, `_`, `-`, or `.`. Raw mode is for trusted preformatted prompts. Tool schemas guide generation; the server does not constrain sampling to a schema.
 - Flags: `0x01` enable thinking; `0x02` preserve thinking; `0x04` reset prefix cache; `0x08` count rendered tokens without GPU execution or changing the cache; `0x10` use extended message count and result references; `0x20` use model-native argument replay; `0x40` query server capabilities.
-- Legacy messages use `n_msgs` and zero `extended_n_msgs` and `tool_ref`. Extended messages set `n_msgs=0`; `tool_ref` is a 1-based index into the request's flattened `ToolCall` records. A result references a call on the preceding assistant turn; explicit duplicates are rejected. LFM3 requires one result per call in a referenced group and renders them in call order. In legacy mode results are positional. The adapter maps its opaque call IDs to these indices.
+- Legacy messages use `n_msgs` and zero `extended_n_msgs` and `tool_ref`. Extended messages set `n_msgs=0`; `tool_ref` is a 1-based index into the request's flattened `ToolCall` records. A result references a call on the preceding assistant turn; explicit duplicates are rejected. LFM3 requires one result per call in a referenced group and renders them in call order. In legacy mode results are positional. Clients using opaque call IDs must map them to these indices.
 - `max_tokens=0` allows up to 512 tokens or the remaining capacity, whichever is smaller. `top_k=0` selects the engine default; `top_k=1` or `temp=0` gives greedy sampling. `repeat_penalty=0` means disabled.
 - At most 8,192 messages (255 with the legacy header), 256 tool definitions, 8,192 historical calls, and 32,768 historical arguments per request. Payload limit is `16 * configured_context + 65536` bytes. The model's context is counting tokens, not bytes.
 - With `0x20`, Gemma arguments use native literals with `<|"|>` delimiters and may contain arrays and nested objects. The quote frame disambiguates native quotes from text. Without this flag, Gemma's historical argument values are treated as strings. LFM3 parameters are text, with JSON for structured values; the client uses the tool schema to interpret them.
@@ -118,9 +83,7 @@ Response frames use `kind:u8, reserved:u8=0, length:u16, payload[length]`:
 zig build test                                      # arena, wire, prefix, and parser unit tests
 ./zig-out/bin/nanite bench --model "$MODEL"         # asserts a tool call and prints prefix reuse
 ./zig-out/bin/nanite check --model "$MODEL"         # CPU vs GPU top-64 audit and greedy smoke tests
-python3 tests/integration.py ./zig-out/bin/nanite --model "$MODEL" --context 262144
+node tests/integration.mjs ./zig-out/bin/nanite --model "$MODEL" --context 262144
 ```
 
-For a real Pi tool loop and before/after comparison, see the [Pi benchmark](tests/PI_BENCHMARK.md).
-
-The integration test checks the exact prompt limit, runs real prefill beyond 3K, compares warm and cold results, exercises typed tool round-trips and stop reasons, and tests disconnect cancellation. Pass `--full-prefill` to also generate a token at the final position of the entire context; this can take a long time on a cold cache. An optional `--llama-completion PATH --model FILE` checks a greedy raw completion against a llama.cpp build that supports the checkpoint.
+The integration test uses Node.js 18+ with no external packages. It checks the exact prompt limit, runs real prefill beyond 3K, compares warm and cold results, exercises typed tool round-trips and stop reasons, and tests disconnect cancellation. Pass `--full-prefill` to also generate a token at the final position of the entire context; this can take a long time on a cold cache. An optional `--llama-completion PATH --model FILE` checks a greedy raw completion against a llama.cpp build that supports the checkpoint.
