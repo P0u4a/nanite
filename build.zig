@@ -95,4 +95,14 @@ pub fn build(b: *std.Build) void {
         const module = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = .debug });
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
     }
+    const kv_pool_mod = b.createModule(.{
+        .root_source_file = b.path("src/arch/lfm3/kv_pool.zig"),
+        .target = target,
+        .optimize = .debug,
+        .link_libc = true,
+    });
+    kv_pool_mod.addImport("prefix", prefix);
+    kv_pool_mod.addImport("gguf_common", gguf_common);
+    kv_pool_mod.addImport("metal4_common", metal4_common);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = kv_pool_mod })).step);
 }

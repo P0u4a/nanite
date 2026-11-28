@@ -3,6 +3,7 @@ const Prefix = @import("prefix").Prefix;
 const c = std.c;
 const gguf = @import("gguf.zig");
 const m4 = @import("metal4_common");
+pub const kv_pool = @import("kv_pool.zig");
 
 const arena = m4.arena;
 
@@ -33,16 +34,20 @@ pub const PREFILL_MAX_B: usize = 32;
 pub const EPH_MAX_B: usize = 256;
 pub const EPH_THRESHOLD_B: usize = 64;
 pub const MAX_CHUNKS_PER_CB: usize = 5;
+pub const MAX_EXEC_B: usize = kv_pool.MAX_EXEC_B;
 
-// Recurrent ShortConv State Size: 13 layers x 6 taps x 2048 floats = 638,976 B (624 KB)
-pub const CONV_STATE_FLOATS: usize = gguf.N_CONV_LAYERS * gguf.CONV_STATE_LEN * gguf.D_MODEL;
-pub const CONV_STATE_BYTES: usize = CONV_STATE_FLOATS * @sizeOf(f32);
-pub const N_CONV_CHECKPOINTS: usize = 4;
+pub const D_KV: usize = kv_pool.D_KV;
+pub const CONV_STATE_FLOATS: usize = kv_pool.CONV_STATE_FLOATS;
+pub const CONV_STATE_BYTES: usize = kv_pool.CONV_STATE_BYTES;
 
-// Ring-Buffered SWA KV Cache: 5 layers x 2(K,V) x 512 ring slots x 512 dims (FP16) = 5.00 MiB (+ 4 x 2.50 MiB checkpoints)
-pub const D_KV: usize = gguf.N_HEAD_KV * gguf.HEAD_DIM;
-pub const SWA_LIVE_HALFS: usize = gguf.N_SWA_LAYERS * 2 * gguf.SWA_RING_CAP * D_KV;
-pub const SWA_CKPT_HALFS: usize = gguf.N_SWA_LAYERS * 2 * gguf.SWA_WINDOW * D_KV;
+pub const DecodeItem = struct {
+    slot_idx: usize,
+    pos: u32,
+    token_id: u32,
+    temp: f32,
+    top_k: u32,
+    repeat_penalty: f32,
+};
 
 pub const KernelCtrl = extern struct {
     token_ids: [4]u32,
@@ -79,8 +84,7 @@ const LAYER_IDS_OFFSET = control.offsets[1];
 const CHUNK_CTRL_OFFSET = control.offsets[2];
 const half_row = gguf.D_MODEL * @sizeOf(f16);
 const batch_plane = PREFILL_MAX_B * half_row;
-const layer_work = 2 * batch_plane; // two static prefill planes; also contains Q8_0 FFN intermediate
-// Phase 0: decode and static-prefill layer work. Phase 1: LM head + sampler.
+const layer_work = 2 * batch_plane;
 const work = arena.plan(&.{
     .{ .bytes = layer_work, .first = 0, .last = 0 },
     .{ .bytes = arena.candidate_bytes, .first = 1, .last = 1 },
@@ -95,10 +99,10 @@ const scratch = arena.plan(&.{
 pub const SCRATCH_BYTES = scratch.bytes;
 const sxh = scratch.offsets[3] + work.offsets[2];
 const eph = arena.plan(&.{
-    .{ .bytes = half_row }, // residual
-    .{ .bytes = half_row }, // norm / attention
+    .{ .bytes = half_row },
+    .{ .bytes = half_row },
     .{ .bytes = @max(3 * half_row, gguf.D_FFN * @sizeOf(f16)) },
-    .{ .bytes = half_row }, // FFN output
+    .{ .bytes = half_row },
 }, 16);
 const RAW_MSL: [:0]const u8 = arena.msl(.{
     .OFF_RES = scratch.offsets[1],
@@ -123,14 +127,19 @@ comptime {
         @compileError("LFM arena changed: audit the dispatch lifetimes and rerun performance tests");
 }
 
-pub const ConvCheckpoint = struct {
-    digest: [16]u8 = undefined,
-    valid: bool = false,
-    pos: u32 = 0,
-    tag: u8 = 0, // 1=system_end, 2=think_start, 3=turn_end
-};
+extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*anyopaque, newlen: usize) c_int;
 
-/// Native Metal 4 Single-Command-Buffer Fused Pipeline Engine
+fn detectMachineSlabs(model_bytes: usize) u32 {
+    var memsize: u64 = 16 * 1024 * 1024 * 1024;
+    var len: usize = @sizeOf(u64);
+    _ = sysctlbyname("hw.memsize", &memsize, &len, null, 0);
+    const avail: u64 = memsize -| (@as(u64, model_bytes) + 4 * 1024 * 1024 * 1024);
+    const kv_budget: u64 = (avail * 60) / 100;
+    const slabs: u64 = kv_budget / kv_pool.KV_SLAB_BYTES;
+    return @intCast(@max(4, @min(slabs, kv_pool.MAX_KV_SLABS)));
+}
+
+/// Native Metal 4 Single-Command-Buffer Fused Pipeline Engine w/ Paged KV & Dynamic Multi-Batch Decode
 pub const Metal4Engine = struct {
     device: Id,
     queue: Id,
@@ -156,7 +165,7 @@ pub const Metal4Engine = struct {
     pso_dec_lmhead: Id,
     pso_dec_sample: Id,
 
-    // Prefill (B<=32) Static 516 KiB MMA PSOs
+    // Prefill (B<=32) Static 516 KiB MMA PSOs (also reused by Batched Decode!)
     pso_pre_embed: Id,
     pso_pre_sc_in: Id,
     pso_pre_sc_state: Id,
@@ -183,36 +192,106 @@ pub const Metal4Engine = struct {
     pso_eph_ffn_down: Id,
     pso_eph_post_ffn: Id,
 
+    // Batched Decode (B=2..32) Multi-Slot MMA + Paged GQA + Amortized Q6_K LM-Head PSOs
+    pso_bdec_embed: Id,
+    pso_bdec_sc_in: Id,
+    pso_bdec_attn_qkvg: Id,
+    pso_bdec_attn_qknorm: Id,
+    pso_bdec_attn_gqa_fused: Id,
+    pso_bdec_attn_gqa_split: Id,
+    pso_bdec_attn_gqa_reduce: Id,
+    pso_bdec_post_ffn: Id,
+    pso_bdec_lmhead: Id,
+    pso_bdec_lmhead_g4: Id,
+    pso_bdec_sample: Id,
+
+    // Zero-SRAM Shift-Free Multi-Vector GEMV Decode (B=2..4) PSOs (isolated register files!)
+    pso_mv_embed: Id,
+    pso_mv_sc_state: Id,
+    pso_mv_attn_qknorm: Id,
+    pso_mv_attn_gqa_fused: Id,
+    pso_mv_attn_gqa_split: Id,
+    pso_mv_attn_gqa_reduce: Id,
+    pso_mv_post_attn: Id,
+    pso_mv_post_ffn: Id,
+    pso_mv_b2_sc_in: Id,
+    pso_mv_b2_lin_out: Id,
+    pso_mv_b2_attn_qkvg: Id,
+    pso_mv_b2_swiglu: Id,
+    pso_mv_b2_ffn_down: Id,
+    pso_mv_b4_sc_in: Id,
+    pso_mv_b4_lin_out: Id,
+    pso_mv_b4_attn_qkvg: Id,
+    pso_mv_b4_swiglu: Id,
+    pso_mv_b4_ffn_down: Id,
+
     gguf_mtl_buf: Id,
     gguf_ptr: [*]const u8,
     scratch_mtl_buf: Id,
-    kv_mtl_buf: Id,
-    conv_mtl_buf: Id,
 
     scratch_ptr: [*]align(16) u8,
     ctrl: *KernelCtrl,
     chunk_ctrls: *[2][MAX_CHUNKS_PER_CB]ChunkCtrl,
-    kv_ptr: [*]u16,
-    conv_ptr: [*]f32,
 
     eph_ptr: ?[*]align(16384) u8,
     eph_len: usize,
     eph_buf: Id,
     eph_b_stride: u32,
 
+    // Lazy multi-batch decode scratch (mapped only when B >= 2)
+    bdec_work_ptr: ?[*]align(16384) u8,
+    bdec_work_buf: Id,
+    bdec_split_gpu: u64,
+    bdec_cand_gpu: u64,
+
+    pool: kv_pool.KvPool,
+    active_slot: usize,
+
     event_counter: u64,
     rng_counter: u32,
     max_seq: u32,
-    global_kv_halfs: usize,
     kv_bytes: usize,
     conv_total_bytes: usize,
-
-    prefix: Prefix,
-    ckpts: [N_CONV_CHECKPOINTS]ConvCheckpoint,
-    next_ckpt_slot: usize,
     layer_kinds: [gguf.N_LAYERS]u32,
 
+    fn gpuPinHook(ctx: *anyopaque, ptr: [*]align(16384) u8, len: usize) ?kv_pool.PinnedBuf {
+        const self: *Metal4Engine = @ptrCast(@alignCast(ctx));
+        const pool = m4.objc_autoreleasePoolPush();
+        defer m4.objc_autoreleasePoolPop(pool);
+        const buf = msg4(
+            Id,
+            self.device,
+            "newBufferWithBytesNoCopy:length:options:deallocator:",
+            @as(*anyopaque, @ptrCast(ptr)),
+            len,
+            MTLResourceStorageModeShared,
+            @as(?*anyopaque, null),
+        ) orelse return null;
+        var one = [1]Id{buf};
+        msg2(void, self.residency_set, "addAllocations:count:", @as(*const [1]Id, &one), @as(usize, 1));
+        msg0(void, self.residency_set, "commit");
+        msg0(void, self.residency_set, "requestResidency");
+        const gpu_addr = msg0(u64, buf, "gpuAddress");
+        return .{ .mtl_buf = buf, .gpu_addr = gpu_addr };
+    }
+
+    fn gpuUnpinHook(ctx: *anyopaque, buf: Id) void {
+        if (buf == null) return;
+        const self: *Metal4Engine = @ptrCast(@alignCast(ctx));
+        const pool = m4.objc_autoreleasePoolPush();
+        defer m4.objc_autoreleasePoolPop(pool);
+        var one = [1]Id{buf};
+        msg2(void, self.residency_set, "removeAllocations:count:", @as(*const [1]Id, &one), @as(usize, 1));
+        msg0(void, self.residency_set, "commit");
+        _ = msg1(usize, buf, "setPurgeableState:", MTLPurgeableStateEmpty);
+        msg0(void, buf, "release");
+    }
+
     pub fn initInPlace(self: *Metal4Engine, model: *const gguf.MappedModel, max_seq: u32) !void {
+        try self.initInPlaceWithSlots(model, max_seq, 64);
+    }
+
+    pub fn initInPlaceWithSlots(self: *Metal4Engine, model: *const gguf.MappedModel, max_seq: u32, max_slots_opt: u32) !void {
         const pool = m4.objc_autoreleasePoolPush();
         defer m4.objc_autoreleasePoolPop(pool);
         const dev = MTLCreateSystemDefaultDevice() orelse return error.NoMetalDevice;
@@ -220,16 +299,18 @@ pub const Metal4Engine = struct {
         self.max_seq = max_seq;
         self.event_counter = 0;
         self.rng_counter = 0xC0FFEE42;
-        self.prefix.len = 0;
-        self.ckpts = @splat(.{});
-        self.next_ckpt_slot = 0;
+        self.active_slot = 0;
         self.eph_ptr = null;
         self.eph_len = 0;
         self.eph_buf = null;
         self.eph_b_stride = 0;
+        self.bdec_work_ptr = null;
+        self.bdec_work_buf = null;
+        self.bdec_split_gpu = 0;
+        self.bdec_cand_gpu = 0;
         for (0..gguf.N_LAYERS) |il| self.layer_kinds[il] = model.layers[il].kind;
 
-        // Metal 4 Compiler + MSL 4.0 Fused Kernels Compilation (releasing temporary compiler AST/IR heap once built)
+        // Metal 4 Compiler + MSL 4.0 Fused Kernels Compilation
         const comp_desc = allocInit("MTL4CompilerDescriptor");
         var ns_err: Id = null;
         const compiler = msg2(Id, dev, "newCompilerWithDescriptor:error:", comp_desc, &ns_err) orelse {
@@ -267,7 +348,7 @@ pub const Metal4Engine = struct {
 
         self.pso_pre_embed = try buildPso(compiler, lib, "k_pre_embed_prenorm", 256);
         self.pso_pre_sc_in = try buildPso(compiler, lib, "k_pre_shortconv_in_mm", 128);
-        self.pso_pre_sc_state = self.pso_pre_sc_in; // Fused directly into k_pre_shortconv_in_mm!
+        self.pso_pre_sc_state = self.pso_pre_sc_in;
         self.pso_pre_lin_out = try buildPso(compiler, lib, "k_pre_linear_out_mm", 128);
         self.pso_pre_attn_qkvg = try buildPso(compiler, lib, "k_pre_attn_qkvg_mm", 128);
         self.pso_pre_attn_qknorm = try buildPso(compiler, lib, "k_pre_attn_qknorm_rope_kv", 256);
@@ -290,6 +371,37 @@ pub const Metal4Engine = struct {
         self.pso_eph_ffn_down = try buildPso(compiler, lib, "k_eph_ffn_down_mm", 128);
         self.pso_eph_post_ffn = try buildPso(compiler, lib, "k_eph_post_ffn_prenorm", 256);
 
+        self.pso_bdec_embed = try buildPso(compiler, lib, "k_bdec_embed_prenorm", 256);
+        self.pso_bdec_sc_in = try buildPso(compiler, lib, "k_bdec_shortconv_in_mm", 128);
+        self.pso_bdec_attn_qkvg = try buildPso(compiler, lib, "k_bdec_attn_qkvg_mm", 128);
+        self.pso_bdec_attn_qknorm = try buildPso(compiler, lib, "k_bdec_attn_qknorm_rope_kv", 256);
+        self.pso_bdec_attn_gqa_fused = try buildPso(compiler, lib, "k_bdec_attn_gqa_fused", 256);
+        self.pso_bdec_attn_gqa_split = try buildPso(compiler, lib, "k_bdec_attn_gqa_split", 128);
+        self.pso_bdec_attn_gqa_reduce = try buildPso(compiler, lib, "k_bdec_attn_gqa_reduce", 256);
+        self.pso_bdec_post_ffn = try buildPso(compiler, lib, "k_bdec_post_ffn_prenorm", 256);
+        self.pso_bdec_lmhead = try buildPso(compiler, lib, "k_bdec_q6k_lmhead", 128);
+        self.pso_bdec_lmhead_g4 = try buildPso(compiler, lib, "k_bdec_q6k_lmhead_g4", 128);
+        self.pso_bdec_sample = try buildPso(compiler, lib, "k_bdec_sample_topk", 256);
+
+        self.pso_mv_embed = try buildPso(compiler, lib, "k_mv_embed_prenorm", 256);
+        self.pso_mv_sc_state = try buildPso(compiler, lib, "k_mv_shortconv_state", 64);
+        self.pso_mv_attn_qknorm = try buildPso(compiler, lib, "k_mv_attn_qknorm_rope_kv", 256);
+        self.pso_mv_attn_gqa_fused = try buildPso(compiler, lib, "k_mv_attn_gqa_fused", 256);
+        self.pso_mv_attn_gqa_split = try buildPso(compiler, lib, "k_mv_attn_gqa_split", 128);
+        self.pso_mv_attn_gqa_reduce = try buildPso(compiler, lib, "k_mv_attn_gqa_reduce", 256);
+        self.pso_mv_post_attn = try buildPso(compiler, lib, "k_mv_post_attn_prenorm", 256);
+        self.pso_mv_post_ffn = try buildPso(compiler, lib, "k_mv_post_ffn_prenorm", 256);
+        self.pso_mv_b2_sc_in = try buildPso(compiler, lib, "k_mv_b2_shortconv_in", 64);
+        self.pso_mv_b2_lin_out = try buildPso(compiler, lib, "k_mv_b2_linear_out", 64);
+        self.pso_mv_b2_attn_qkvg = try buildPso(compiler, lib, "k_mv_b2_attn_qkvg", 64);
+        self.pso_mv_b2_swiglu = try buildPso(compiler, lib, "k_mv_b2_swiglu_gate_up", 64);
+        self.pso_mv_b2_ffn_down = try buildPso(compiler, lib, "k_mv_b2_ffn_down", 64);
+        self.pso_mv_b4_sc_in = try buildPso(compiler, lib, "k_mv_b4_shortconv_in", 64);
+        self.pso_mv_b4_lin_out = try buildPso(compiler, lib, "k_mv_b4_linear_out", 64);
+        self.pso_mv_b4_attn_qkvg = try buildPso(compiler, lib, "k_mv_b4_attn_qkvg", 64);
+        self.pso_mv_b4_swiglu = try buildPso(compiler, lib, "k_mv_b4_swiglu_gate_up", 64);
+        self.pso_mv_b4_ffn_down = try buildPso(compiler, lib, "k_mv_b4_ffn_down", 64);
+
         msg0(void, lib, "release");
         msg0(void, lib_desc, "release");
         msg0(void, opts, "release");
@@ -304,7 +416,7 @@ pub const Metal4Engine = struct {
         self.cmd_bufs[1] = msg0(Id, dev, "newCommandBuffer") orelse return error.Metal4CmdBufFailed;
         self.shared_event = msg0(Id, dev, "newSharedEvent") orelse return error.SharedEventFailed;
 
-        // Zero-copy wrap of page-aligned read-only MAP_SHARED GGUF weights)
+        // Zero-copy wrap of page-aligned read-only MAP_SHARED GGUF weights
         self.gguf_ptr = model.mmap_ptr;
         self.gguf_mtl_buf = msg4(
             Id,
@@ -319,16 +431,6 @@ pub const Metal4Engine = struct {
         // Unified Scratch Buffer (516.0 KiB)
         self.scratch_mtl_buf = msg2(Id, dev, "newBufferWithLength:options:", SCRATCH_BYTES, MTLResourceStorageModeShared) orelse return error.ScratchAllocFailed;
 
-        // Compact Hybrid KV Cache: 6 Global layers (max_seq) + 5 SWA Ring layers (512) + 4 SWA Checkpoints (256)
-        self.global_kv_halfs = gguf.N_GLOBAL_LAYERS * 2 * @as(usize, max_seq) * D_KV;
-        const total_kv_halfs = self.global_kv_halfs + SWA_LIVE_HALFS + N_CONV_CHECKPOINTS * SWA_CKPT_HALFS;
-        self.kv_bytes = total_kv_halfs * @sizeOf(u16);
-        self.kv_mtl_buf = msg2(Id, dev, "newBufferWithLength:options:", self.kv_bytes, MTLResourceStorageModeShared) orelse return error.KvAllocFailed;
-
-        // Recurrent ShortConv Buffer
-        self.conv_total_bytes = CONV_STATE_BYTES * (1 + N_CONV_CHECKPOINTS);
-        self.conv_mtl_buf = msg2(Id, dev, "newBufferWithLength:options:", self.conv_total_bytes, MTLResourceStorageModeShared) orelse return error.ConvAllocFailed;
-
         const raw_scratch = msg0([*]align(16) u8, self.scratch_mtl_buf, "contents");
         @memset(raw_scratch[0..control.bytes], 0);
         self.scratch_ptr = raw_scratch;
@@ -340,32 +442,37 @@ pub const Metal4Engine = struct {
             p.* = @intCast(il);
         }
 
-        self.kv_ptr = @ptrCast(@alignCast(msg0([*]u8, self.kv_mtl_buf, "contents")));
-
-        const raw_conv = msg0([*]u8, self.conv_mtl_buf, "contents");
-        @memset(raw_conv[0..CONV_STATE_BYTES], 0);
-        self.conv_ptr = @ptrCast(@alignCast(raw_conv));
-
-        // Residency Set. pin all 4 permanent buffers on the Metal 4 Command Queue (capacity 8 allows transient prefill pin)
+        // Residency Set (auto-grows; starts with generous capacity for dynamic KV slabs + slots)
         const res_desc = allocInit("MTLResidencySetDescriptor");
-        msg1(void, res_desc, "setInitialCapacity:", @as(usize, 8));
+        msg1(void, res_desc, "setInitialCapacity:", @as(usize, 256));
         self.residency_set = msg2(Id, dev, "newResidencySetWithDescriptor:error:", res_desc, &ns_err) orelse return error.ResidencyFailed;
         msg0(void, res_desc, "release");
-        var allocs = [4]Id{ self.gguf_mtl_buf, self.scratch_mtl_buf, self.kv_mtl_buf, self.conv_mtl_buf };
-        msg2(void, self.residency_set, "addAllocations:count:", @as(*const [4]Id, &allocs), @as(usize, 4));
+        var base_allocs = [2]Id{ self.gguf_mtl_buf, self.scratch_mtl_buf };
+        msg2(void, self.residency_set, "addAllocations:count:", @as(*const [2]Id, &base_allocs), @as(usize, 2));
         msg0(void, self.residency_set, "commit");
         msg1(void, self.queue, "addResidencySet:", self.residency_set);
         msg0(void, self.residency_set, "requestResidency");
 
+        // Initialize Paged KV + Lazy Multi-Slot Pool (starts with 1 slot + on-demand slabs)
+        const max_slabs = detectMachineSlabs(model.file_size);
+        const max_slots: u32 = if (max_slots_opt == 0) 64 else max_slots_opt;
+        try self.pool.initInPlace(max_seq, max_slots, max_slabs, .{
+            .ctx = self,
+            .pin = gpuPinHook,
+            .unpin = gpuUnpinHook,
+        });
+        // Warm 1 initial 24 MiB slab lazily on first page alloc; report startup state sizes
+        self.refreshMemoryStats();
+
         // Immutable Metal 4 Argument Tables (2 double-buffered banks x 5 chunk slots x 24 layers)
         const gguf_gpu = msg0(u64, self.gguf_mtl_buf, "gpuAddress");
         const scratch_gpu = msg0(u64, self.scratch_mtl_buf, "gpuAddress");
-        const kv_gpu = msg0(u64, self.kv_mtl_buf, "gpuAddress");
-        const conv_gpu = msg0(u64, self.conv_mtl_buf, "gpuAddress");
+        const pool_gpu = self.pool.pool_hdr_gpu;
 
         const arg_desc = allocInit("MTL4ArgumentTableDescriptor");
         msg1(void, arg_desc, "setMaxBufferBindCount:", @as(usize, 7));
         for (0..2) |bank| {
+            const bank_gpu = self.pool.bankGpuAddr(bank);
             for (0..MAX_CHUNKS_PER_CB) |ci| {
                 const flat_ci = bank * MAX_CHUNKS_PER_CB + ci;
                 const ch_gpu = scratch_gpu + CHUNK_CTRL_OFFSET + @as(u64, flat_ci * @sizeOf(ChunkCtrl));
@@ -373,8 +480,8 @@ pub const Metal4Engine = struct {
                     const at = msg2(Id, dev, "newArgumentTableWithDescriptor:error:", arg_desc, &ns_err) orelse return error.ArgTableFailed;
                     msg2(void, at, "setAddress:atIndex:", gguf_gpu, @as(usize, 0));
                     msg2(void, at, "setAddress:atIndex:", scratch_gpu, @as(usize, 1));
-                    msg2(void, at, "setAddress:atIndex:", kv_gpu, @as(usize, 2));
-                    msg2(void, at, "setAddress:atIndex:", conv_gpu, @as(usize, 3));
+                    msg2(void, at, "setAddress:atIndex:", pool_gpu, @as(usize, 2));
+                    msg2(void, at, "setAddress:atIndex:", bank_gpu, @as(usize, 3));
                     msg2(void, at, "setAddress:atIndex:", scratch_gpu + LAYER_IDS_OFFSET + @as(u64, il * 16), @as(usize, 4));
                     msg2(void, at, "setAddress:atIndex:", ch_gpu, @as(usize, 5));
                     msg2(void, at, "setAddress:atIndex:", scratch_gpu, @as(usize, 6));
@@ -401,130 +508,130 @@ pub const Metal4Engine = struct {
         }
     }
 
+    pub fn refreshMemoryStats(self: *Metal4Engine) void {
+        self.kv_bytes = self.pool.liveKvBytes();
+        self.conv_total_bytes = self.pool.liveSlotStateBytes();
+    }
+
+    // ------------------------------------------------------------------------
+    // Multi-Slot Management & Prefix Reuse
+    // ------------------------------------------------------------------------
+    pub fn setActiveSlot(self: *Metal4Engine, slot_idx: usize) void {
+        self.active_slot = slot_idx;
+    }
+
+    pub fn acquireSlot(self: *Metal4Engine, prompt: []const u32, owner_fd: i32, now_ns: u64) !usize {
+        const s = try self.pool.acquireSlot(prompt, owner_fd, now_ns);
+        self.refreshMemoryStats();
+        return s;
+    }
+
+    pub fn releaseSlot(self: *Metal4Engine, slot_idx: usize, now_ns: u64) void {
+        self.pool.releaseSlot(slot_idx, now_ns);
+    }
+
+    pub fn evictIdleSlots(self: *Metal4Engine, now_ns: u64, idle_ns: u64) void {
+        self.waitEvent(self.event_counter);
+        self.pool.evictIdleSlots(now_ns, idle_ns);
+        self.refreshMemoryStats();
+    }
+
+    pub fn resetSlot(self: *Metal4Engine, slot_idx: usize) void {
+        self.pool.resetSlot(slot_idx);
+    }
+
     pub fn resetCache(self: *Metal4Engine) void {
-        self.prefix.len = 0;
-        self.ckpts = @splat(.{});
-        self.next_ckpt_slot = 0;
-        @memset(self.conv_ptr[0..CONV_STATE_FLOATS], 0.0);
+        self.pool.resetSlot(self.active_slot);
+    }
+
+    pub fn saveConvCheckpointSlot(self: *Metal4Engine, slot_idx: usize, pos: u32, tag: u8) void {
+        self.pool.saveCheckpoint(slot_idx, pos, tag);
     }
 
     pub fn saveConvCheckpoint(self: *Metal4Engine, pos: u32, tag: u8) void {
-        var slot: usize = self.next_ckpt_slot;
-        for (0..N_CONV_CHECKPOINTS) |i| {
-            if (self.ckpts[i].valid and (self.ckpts[i].pos == pos or self.ckpts[i].tag == tag)) {
-                slot = i;
-                break;
-            }
-        }
-        if (!self.ckpts[slot].valid or (self.ckpts[slot].pos != pos and self.ckpts[slot].tag != tag)) {
-            self.next_ckpt_slot = (slot + 1) % N_CONV_CHECKPOINTS;
-        }
-        assert(pos == self.prefix.len);
-        self.ckpts[slot] = .{ .valid = true, .pos = pos, .tag = tag, .digest = self.prefix.checkpoint() };
+        self.pool.saveCheckpoint(self.active_slot, pos, tag);
+    }
 
-        const dst_conv = self.conv_ptr[(1 + slot) * CONV_STATE_FLOATS .. (2 + slot) * CONV_STATE_FLOATS];
-        @memcpy(dst_conv, self.conv_ptr[0..CONV_STATE_FLOATS]);
-
-        const win_len: usize = @min(@as(usize, pos), gguf.SWA_WINDOW);
-        if (win_len > 0) {
-            const start_p: usize = @as(usize, pos) - win_len;
-            const swa_live_base = self.kv_ptr + self.global_kv_halfs;
-            const swa_ckpt_base = swa_live_base + SWA_LIVE_HALFS + slot * SWA_CKPT_HALFS;
-            for (0..(gguf.N_SWA_LAYERS * 2)) |plane| {
-                const src_plane = swa_live_base + plane * (gguf.SWA_RING_CAP * D_KV);
-                const dst_plane = swa_ckpt_base + plane * (gguf.SWA_WINDOW * D_KV);
-                for (0..win_len) |wi| {
-                    const ring_slot = (start_p + wi) & (gguf.SWA_RING_CAP - 1);
-                    @memcpy(dst_plane[wi * D_KV .. (wi + 1) * D_KV], src_plane[ring_slot * D_KV .. (ring_slot + 1) * D_KV]);
-                }
-            }
-        }
+    pub fn preparePrefixReuseSlot(self: *Metal4Engine, slot_idx: usize, prompt: []const u32) u32 {
+        return self.pool.preparePrefixReuse(slot_idx, prompt);
     }
 
     pub fn preparePrefixReuse(self: *Metal4Engine, prompt: []const u32) u32 {
-        if (prompt.len == 0) return 0;
-        const matched = self.prefix.match(prompt);
-        var lcp_u32 = matched;
-        for (self.ckpts) |ck| {
-            if (ck.valid and Prefix.matchCheckpoint(prompt, matched, ck.pos, ck.digest)) lcp_u32 = @max(lcp_u32, ck.pos);
-        }
-        if (lcp_u32 == self.prefix.len and lcp_u32 > 0) {
-            return lcp_u32;
-        }
+        return self.pool.preparePrefixReuse(self.active_slot, prompt);
+    }
 
-        var best_pos: u32 = 0;
-        var best_slot: ?usize = null;
-        for (0..N_CONV_CHECKPOINTS) |i| {
-            if (self.ckpts[i].valid and self.ckpts[i].pos <= lcp_u32 and self.ckpts[i].pos > best_pos) {
-                best_pos = self.ckpts[i].pos;
-                best_slot = i;
-            }
-        }
-
-        for (0..N_CONV_CHECKPOINTS) |i| {
-            if (self.ckpts[i].valid and self.ckpts[i].pos > lcp_u32) {
-                self.ckpts[i].valid = false;
-            }
-        }
-
-        if (best_slot) |s| {
-            const src_conv = self.conv_ptr[(1 + s) * CONV_STATE_FLOATS .. (2 + s) * CONV_STATE_FLOATS];
-            @memcpy(self.conv_ptr[0..CONV_STATE_FLOATS], src_conv);
-
-            const win_len: usize = @min(@as(usize, best_pos), gguf.SWA_WINDOW);
-            if (win_len > 0) {
-                const start_p: usize = @as(usize, best_pos) - win_len;
-                const swa_live_base = self.kv_ptr + self.global_kv_halfs;
-                const swa_ckpt_base = swa_live_base + SWA_LIVE_HALFS + s * SWA_CKPT_HALFS;
-                for (0..(gguf.N_SWA_LAYERS * 2)) |plane| {
-                    const dst_plane = swa_live_base + plane * (gguf.SWA_RING_CAP * D_KV);
-                    const src_plane = swa_ckpt_base + plane * (gguf.SWA_WINDOW * D_KV);
-                    for (0..win_len) |wi| {
-                        const ring_slot = (start_p + wi) & (gguf.SWA_RING_CAP - 1);
-                        @memcpy(dst_plane[ring_slot * D_KV .. (ring_slot + 1) * D_KV], src_plane[wi * D_KV .. (wi + 1) * D_KV]);
-                    }
-                }
-            }
-
-            self.prefix.rewind(best_pos, prompt);
-            return best_pos;
-        }
-
-        @memset(self.conv_ptr[0..CONV_STATE_FLOATS], 0.0);
-        self.prefix.len = 0;
-        return 0;
+    pub fn recordTokenSlot(self: *Metal4Engine, slot_idx: usize, pos: u32, tok: u32) void {
+        self.pool.slots[slot_idx].prefix.record(pos, tok);
     }
 
     pub fn recordToken(self: *Metal4Engine, pos: u32, tok: u32) void {
-        self.prefix.record(pos, tok);
+        self.pool.slots[self.active_slot].prefix.record(pos, tok);
     }
 
-    fn populateSamplingCtrl(self: *Metal4Engine, pos: u32, temp: f32, top_k: u32, repeat_penalty: f32) void {
+    fn bindSingleSlotBank(self: *Metal4Engine, cb_slot: usize, slot_idx: usize) void {
+        const s = &self.pool.slots[slot_idx];
+        const b = self.pool.bank(cb_slot);
+        b.batch_len = 1;
+        b.n_splits = 1;
+        b.slots[0].swa_gpu = s.swaGpu();
+        b.slots[0].conv_gpu = s.convGpu();
+        b.slots[0].pt_gpu = s.ptGpu();
+    }
+
+    fn populateSamplingCtrl(self: *Metal4Engine, slot_idx: usize, pos: u32, temp: f32, top_k: u32, repeat_penalty: f32) void {
         self.ctrl.temp = temp;
         self.ctrl.top_k = if (top_k == 0) 50 else @min(top_k, 64);
         self.ctrl.repeat_penalty = repeat_penalty;
         self.rng_counter +%= 0x9E3779B9;
         self.ctrl.rng_seed = self.rng_counter ^ pos;
-
-        self.ctrl.n_recent = self.prefix.recent(&self.ctrl.recent_tokens);
+        self.ctrl.n_recent = self.pool.slots[slot_idx].prefix.recent(&self.ctrl.recent_tokens);
     }
 
-    /// Map page-aligned anonymous unified memory directly via XNU `mmap` and zero-copy pin into Metal 4
-    /// ONLY for the duration of a long prefill (`uncached > 64`).
+    // ------------------------------------------------------------------------
+    // Lazy Multi-Batch Scratch (`6.03 MiB`, mapped only when B >= 2)
+    // ------------------------------------------------------------------------
+    fn ensureBdecWork(self: *Metal4Engine) !void {
+        if (self.bdec_work_buf != null) return;
+        const raw = c.mmap(null, kv_pool.BDEC_WORK_BYTES, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        if (raw == c.MAP_FAILED) return error.BdecScratchFailed;
+        const ptr: [*]align(16384) u8 = @ptrCast(@alignCast(raw));
+        const pin = gpuPinHook(self, ptr, kv_pool.BDEC_WORK_BYTES) orelse {
+            _ = c.munmap(@ptrCast(ptr), kv_pool.BDEC_WORK_BYTES);
+            return error.BdecScratchFailed;
+        };
+        self.bdec_work_ptr = ptr;
+        self.bdec_work_buf = pin.mtl_buf;
+        self.bdec_split_gpu = pin.gpu_addr;
+        self.bdec_cand_gpu = pin.gpu_addr + kv_pool.BDEC_SPLIT_BYTES;
+        self.pool.setBdecWorkGpu(self.bdec_split_gpu, self.bdec_cand_gpu);
+    }
+
+    pub fn releaseBdecWork(self: *Metal4Engine) void {
+        if (self.bdec_work_buf) |buf| {
+            self.waitEvent(self.event_counter);
+            gpuUnpinHook(self, buf);
+            if (self.bdec_work_ptr) |p| {
+                const rc = c.munmap(@ptrCast(p), kv_pool.BDEC_WORK_BYTES);
+                assert(rc == 0);
+            }
+            self.bdec_work_buf = null;
+            self.bdec_work_ptr = null;
+            self.bdec_split_gpu = 0;
+            self.bdec_cand_gpu = 0;
+            self.pool.setBdecWorkGpu(0, 0);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Ephemeral Long-Prefill Scratch (unchanged zero-retention mmap)
+    // ------------------------------------------------------------------------
     pub fn acquireEphemeralScratch(self: *Metal4Engine, total_uncached: usize) bool {
         if (self.eph_buf != null) self.releaseEphemeralScratch();
         const b_cap: usize = @min((total_uncached + 31) & ~@as(usize, 31), EPH_MAX_B);
         const raw_bytes = arena.eph_header + b_cap * eph.bytes;
         const map_bytes: usize = (raw_bytes + 16383) & ~@as(usize, 16383);
 
-        const raw = c.mmap(
-            null,
-            map_bytes,
-            .{ .READ = true, .WRITE = true },
-            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-            -1,
-            0,
-        );
+        const raw = c.mmap(null, map_bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
         if (raw == c.MAP_FAILED) return false;
         const aligned_ptr: [*]align(16384) u8 = @ptrCast(@alignCast(raw));
 
@@ -561,7 +668,6 @@ pub const Metal4Engine = struct {
         return true;
     }
 
-    /// Immediately evict transient Metal buffer + `munmap` XNU pages (`0 B` retained in `phys_footprint`).
     pub fn releaseEphemeralScratch(self: *Metal4Engine) void {
         if (self.eph_buf) |buf| {
             const scratch_gpu = msg0(u64, self.scratch_mtl_buf, "gpuAddress");
@@ -586,28 +692,23 @@ pub const Metal4Engine = struct {
         }
     }
 
-    fn submitEphPrefillAsync(self: *Metal4Engine, slot: usize, batch_len: usize, do_sample: bool) u64 {
+    // ------------------------------------------------------------------------
+    // Ephemeral & Static Prefill (runs on `self.active_slot`)
+    // ------------------------------------------------------------------------
+    fn submitEphPrefillAsync(self: *Metal4Engine, cb_slot: usize, batch_len: usize, do_sample: bool) u64 {
         const pool = m4.objc_autoreleasePoolPush();
         defer m4.objc_autoreleasePoolPop(pool);
         const nt32 = (batch_len + 31) / 32;
-        msg0(void, self.allocators[slot], "reset");
-        msg1(void, self.cmd_bufs[slot], "beginCommandBufferWithAllocator:", self.allocators[slot]);
-        const enc = msg0(Id, self.cmd_bufs[slot], "computeCommandEncoder");
-        msg3(
-            void,
-            enc,
-            "barrierAfterQueueStages:beforeStages:visibilityOptions:",
-            MTLStageDispatch,
-            MTLStageDispatch,
-            MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias,
-        );
+        msg0(void, self.allocators[cb_slot], "reset");
+        msg1(void, self.cmd_bufs[cb_slot], "beginCommandBufferWithAllocator:", self.allocators[cb_slot]);
+        const enc = msg0(Id, self.cmd_bufs[cb_slot], "computeCommandEncoder");
+        msg3(void, enc, "barrierAfterQueueStages:beforeStages:visibilityOptions:", MTLStageDispatch, MTLStageDispatch, MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias);
 
-        encDispatch(enc, self.pso_eph_embed, self.arg_tables[slot][0][0], batch_len, 256);
+        encDispatch(enc, self.pso_eph_embed, self.arg_tables[cb_slot][0][0], batch_len, 256);
         encBarrier(enc);
 
         for (0..gguf.N_LAYERS) |il| {
-            const at = self.arg_tables[slot][0][il];
-
+            const at = self.arg_tables[cb_slot][0][il];
             if (self.layer_kinds[il] == gguf.LAYER_SHORTCONV) {
                 encDispatch2D(enc, self.pso_eph_sc_in, at, 96, nt32, 128);
                 encBarrier(enc);
@@ -633,21 +734,19 @@ pub const Metal4Engine = struct {
             encDispatch2D(enc, self.pso_eph_ffn_down, at, 32, nt32, 128);
             encBarrier(enc);
             encDispatch(enc, self.pso_eph_post_ffn, at, batch_len, 256);
-            if (il + 1 < gguf.N_LAYERS or do_sample) {
-                encBarrier(enc);
-            }
+            if (il + 1 < gguf.N_LAYERS or do_sample) encBarrier(enc);
         }
 
         if (do_sample) {
-            encDispatch(enc, self.pso_dec_lmhead, self.arg_tables[0][0][0], 256, 128);
+            encDispatch(enc, self.pso_dec_lmhead, self.arg_tables[cb_slot][0][0], 256, 128);
             encBarrier(enc);
-            encDispatch(enc, self.pso_dec_sample, self.arg_tables[0][0][0], 1, 256);
+            encDispatch(enc, self.pso_dec_sample, self.arg_tables[cb_slot][0][0], 1, 256);
         }
 
         msg0(void, enc, "endEncoding");
-        msg0(void, self.cmd_bufs[slot], "endCommandBuffer");
+        msg0(void, self.cmd_bufs[cb_slot], "endCommandBuffer");
 
-        var bufs = [1]Id{self.cmd_bufs[slot]};
+        var bufs = [1]Id{self.cmd_bufs[cb_slot]};
         msg2(void, self.queue, "commit:count:", @as(*const [1]Id, &bufs), @as(usize, 1));
 
         self.event_counter += 1;
@@ -656,27 +755,29 @@ pub const Metal4Engine = struct {
         return target_val;
     }
 
-    fn writePrefillTokens(self: *Metal4Engine, slot: usize, base_pos: u32, toks: []const u32) void {
-        const dst: [*]u32 = @ptrCast(@alignCast(self.eph_ptr.? + slot * arena.eph_token_slot));
+    fn writePrefillTokens(self: *Metal4Engine, cb_slot: usize, base_pos: u32, toks: []const u32) void {
+        const dst: [*]u32 = @ptrCast(@alignCast(self.eph_ptr.? + cb_slot * arena.eph_token_slot));
         for (toks, 0..) |tok, i| {
             dst[i] = tok;
             self.recordToken(base_pos + @as(u32, @intCast(i)), tok);
         }
     }
 
-    pub fn prefillEphAsync(self: *Metal4Engine, slot: usize, base_pos: u32, toks: []const u32) u64 {
+    pub fn prefillEphAsync(self: *Metal4Engine, cb_slot: usize, base_pos: u32, toks: []const u32) u64 {
         std.debug.assert(toks.len >= 1 and toks.len <= @as(usize, self.eph_b_stride));
-        self.writePrefillTokens(slot, base_pos, toks);
-        self.chunk_ctrls[slot][0].base_pos = base_pos;
-        self.chunk_ctrls[slot][0].batch_len = @intCast(toks.len);
-        self.chunk_ctrls[slot][0].sample_last = 0;
-        self.chunk_ctrls[slot][0].eph_info = self.eph_b_stride | (@as(u32, @intCast(slot)) << 16);
-        return self.submitEphPrefillAsync(slot, toks.len, false);
+        self.pool.ensureWritableRange(self.active_slot, base_pos, @intCast(toks.len)) catch @panic("KV OOM during prefill");
+        self.bindSingleSlotBank(cb_slot, self.active_slot);
+        self.writePrefillTokens(cb_slot, base_pos, toks);
+        self.chunk_ctrls[cb_slot][0].base_pos = base_pos;
+        self.chunk_ctrls[cb_slot][0].batch_len = @intCast(toks.len);
+        self.chunk_ctrls[cb_slot][0].sample_last = 0;
+        self.chunk_ctrls[cb_slot][0].eph_info = self.eph_b_stride | (@as(u32, @intCast(cb_slot)) << 16);
+        return self.submitEphPrefillAsync(cb_slot, toks.len, false);
     }
 
     pub fn prefillEphSampleSlot(
         self: *Metal4Engine,
-        slot: usize,
+        cb_slot: usize,
         base_pos: u32,
         toks: []const u32,
         temp: f32,
@@ -684,32 +785,27 @@ pub const Metal4Engine = struct {
         repeat_penalty: f32,
     ) u32 {
         std.debug.assert(toks.len >= 1 and toks.len <= @as(usize, self.eph_b_stride));
-        self.writePrefillTokens(slot, base_pos, toks);
-        self.chunk_ctrls[slot][0].base_pos = base_pos;
-        self.chunk_ctrls[slot][0].batch_len = @intCast(toks.len);
-        self.chunk_ctrls[slot][0].sample_last = 1;
-        self.chunk_ctrls[slot][0].eph_info = self.eph_b_stride | (@as(u32, @intCast(slot)) << 16);
-        self.populateSamplingCtrl(base_pos + @as(u32, @intCast(toks.len - 1)), temp, top_k, repeat_penalty);
+        self.pool.ensureWritableRange(self.active_slot, base_pos, @intCast(toks.len)) catch @panic("KV OOM during prefill");
+        self.bindSingleSlotBank(cb_slot, self.active_slot);
+        self.writePrefillTokens(cb_slot, base_pos, toks);
+        self.chunk_ctrls[cb_slot][0].base_pos = base_pos;
+        self.chunk_ctrls[cb_slot][0].batch_len = @intCast(toks.len);
+        self.chunk_ctrls[cb_slot][0].sample_last = 1;
+        self.chunk_ctrls[cb_slot][0].eph_info = self.eph_b_stride | (@as(u32, @intCast(cb_slot)) << 16);
+        self.populateSamplingCtrl(self.active_slot, base_pos + @as(u32, @intCast(toks.len - 1)), temp, top_k, repeat_penalty);
 
-        const ev = self.submitEphPrefillAsync(slot, toks.len, true);
+        const ev = self.submitEphPrefillAsync(cb_slot, toks.len, true);
         self.waitEvent(ev);
         return self.ctrl.out_token;
     }
 
-    fn submitMultiPrefillAsync(self: *Metal4Engine, slot: usize, bases: []const u32, slices: []const []const u32, sample_last: bool) u64 {
+    fn submitMultiPrefillAsync(self: *Metal4Engine, cb_slot: usize, bases: []const u32, slices: []const []const u32, sample_last: bool) u64 {
         const pool = m4.objc_autoreleasePoolPush();
         defer m4.objc_autoreleasePoolPop(pool);
-        msg0(void, self.allocators[slot], "reset");
-        msg1(void, self.cmd_bufs[slot], "beginCommandBufferWithAllocator:", self.allocators[slot]);
-        const enc = msg0(Id, self.cmd_bufs[slot], "computeCommandEncoder");
-        msg3(
-            void,
-            enc,
-            "barrierAfterQueueStages:beforeStages:visibilityOptions:",
-            MTLStageDispatch,
-            MTLStageDispatch,
-            MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias,
-        );
+        msg0(void, self.allocators[cb_slot], "reset");
+        msg1(void, self.cmd_bufs[cb_slot], "beginCommandBufferWithAllocator:", self.allocators[cb_slot]);
+        const enc = msg0(Id, self.cmd_bufs[cb_slot], "computeCommandEncoder");
+        msg3(void, enc, "barrierAfterQueueStages:beforeStages:visibilityOptions:", MTLStageDispatch, MTLStageDispatch, MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias);
 
         for (0..slices.len) |ci| {
             const base_pos = bases[ci];
@@ -719,12 +815,11 @@ pub const Metal4Engine = struct {
             const short_ctx = (@as(usize, base_pos) + batch_len <= 64);
 
             if (ci > 0) encBarrier(enc);
-            encDispatch(enc, self.pso_pre_embed, self.arg_tables[slot][ci][0], batch_len, 256);
+            encDispatch(enc, self.pso_pre_embed, self.arg_tables[cb_slot][ci][0], batch_len, 256);
             encBarrier(enc);
 
             for (0..gguf.N_LAYERS) |il| {
-                const at = self.arg_tables[slot][ci][il];
-
+                const at = self.arg_tables[cb_slot][ci][il];
                 if (self.layer_kinds[il] == gguf.LAYER_SHORTCONV) {
                     encDispatch(enc, self.pso_pre_sc_in, at, 128, 128);
                     encBarrier(enc);
@@ -752,22 +847,20 @@ pub const Metal4Engine = struct {
                 encDispatch(enc, self.pso_pre_ffn_down, at, 128, 128);
                 encBarrier(enc);
                 encDispatch(enc, self.pso_pre_post_ffn, at, batch_len, 256);
-                if (il + 1 < gguf.N_LAYERS or do_sample) {
-                    encBarrier(enc);
-                }
+                if (il + 1 < gguf.N_LAYERS or do_sample) encBarrier(enc);
             }
 
             if (do_sample) {
-                encDispatch(enc, self.pso_dec_lmhead, self.arg_tables[0][0][0], 256, 128);
+                encDispatch(enc, self.pso_dec_lmhead, self.arg_tables[cb_slot][0][0], 256, 128);
                 encBarrier(enc);
-                encDispatch(enc, self.pso_dec_sample, self.arg_tables[0][0][0], 1, 256);
+                encDispatch(enc, self.pso_dec_sample, self.arg_tables[cb_slot][0][0], 1, 256);
             }
         }
 
         msg0(void, enc, "endEncoding");
-        msg0(void, self.cmd_bufs[slot], "endCommandBuffer");
+        msg0(void, self.cmd_bufs[cb_slot], "endCommandBuffer");
 
-        var bufs = [1]Id{self.cmd_bufs[slot]};
+        var bufs = [1]Id{self.cmd_bufs[cb_slot]};
         msg2(void, self.queue, "commit:count:", @as(*const [1]Id, &bufs), @as(usize, 1));
 
         self.event_counter += 1;
@@ -779,36 +872,32 @@ pub const Metal4Engine = struct {
     pub fn waitEvent(self: *Metal4Engine, target_val: u64) void {
         if (target_val == 0) return;
         assert(target_val <= self.event_counter);
-        const signaled = msg2(
-            i8,
-            self.shared_event,
-            "waitUntilSignaledValue:timeoutMS:",
-            target_val,
-            @as(u64, 30000),
-        );
+        const signaled = msg2(i8, self.shared_event, "waitUntilSignaledValue:timeoutMS:", target_val, @as(u64, 30000));
         assert(signaled != 0);
     }
 
-    pub fn prefillMultiAsync(self: *Metal4Engine, slot: usize, bases: []const u32, slices: []const []const u32) u64 {
+    pub fn prefillMultiAsync(self: *Metal4Engine, cb_slot: usize, bases: []const u32, slices: []const []const u32) u64 {
         std.debug.assert(slices.len >= 1 and slices.len <= MAX_CHUNKS_PER_CB);
+        self.bindSingleSlotBank(cb_slot, self.active_slot);
         for (0..slices.len) |ci| {
             const toks = slices[ci];
             const bpos = bases[ci];
             std.debug.assert(toks.len >= 1 and toks.len <= PREFILL_MAX_B);
+            self.pool.ensureWritableRange(self.active_slot, bpos, @intCast(toks.len)) catch @panic("KV OOM during prefill");
             for (0..toks.len) |i| {
-                self.chunk_ctrls[slot][ci].token_ids[i] = toks[i];
+                self.chunk_ctrls[cb_slot][ci].token_ids[i] = toks[i];
                 self.recordToken(bpos + @as(u32, @intCast(i)), toks[i]);
             }
-            self.chunk_ctrls[slot][ci].base_pos = bpos;
-            self.chunk_ctrls[slot][ci].batch_len = @intCast(toks.len);
-            self.chunk_ctrls[slot][ci].sample_last = 0;
+            self.chunk_ctrls[cb_slot][ci].base_pos = bpos;
+            self.chunk_ctrls[cb_slot][ci].batch_len = @intCast(toks.len);
+            self.chunk_ctrls[cb_slot][ci].sample_last = 0;
         }
-        return self.submitMultiPrefillAsync(slot, bases, slices, false);
+        return self.submitMultiPrefillAsync(cb_slot, bases, slices, false);
     }
 
     pub fn prefillMultiSampleSlot(
         self: *Metal4Engine,
-        slot: usize,
+        cb_slot: usize,
         bases: []const u32,
         slices: []const []const u32,
         temp: f32,
@@ -816,48 +905,44 @@ pub const Metal4Engine = struct {
         repeat_penalty: f32,
     ) u32 {
         std.debug.assert(slices.len >= 1 and slices.len <= MAX_CHUNKS_PER_CB);
+        self.bindSingleSlotBank(cb_slot, self.active_slot);
         for (0..slices.len) |ci| {
             const toks = slices[ci];
             const bpos = bases[ci];
             std.debug.assert(toks.len >= 1 and toks.len <= PREFILL_MAX_B);
+            self.pool.ensureWritableRange(self.active_slot, bpos, @intCast(toks.len)) catch @panic("KV OOM during prefill");
             for (0..toks.len) |i| {
-                self.chunk_ctrls[slot][ci].token_ids[i] = toks[i];
+                self.chunk_ctrls[cb_slot][ci].token_ids[i] = toks[i];
                 self.recordToken(bpos + @as(u32, @intCast(i)), toks[i]);
             }
-            self.chunk_ctrls[slot][ci].base_pos = bpos;
-            self.chunk_ctrls[slot][ci].batch_len = @intCast(toks.len);
-            self.chunk_ctrls[slot][ci].sample_last = if (ci + 1 == slices.len) 1 else 0;
+            self.chunk_ctrls[cb_slot][ci].base_pos = bpos;
+            self.chunk_ctrls[cb_slot][ci].batch_len = @intCast(toks.len);
+            self.chunk_ctrls[cb_slot][ci].sample_last = if (ci + 1 == slices.len) 1 else 0;
         }
         const last_i = slices.len - 1;
-        self.populateSamplingCtrl(bases[last_i] + @as(u32, @intCast(slices[last_i].len - 1)), temp, top_k, repeat_penalty);
+        self.populateSamplingCtrl(self.active_slot, bases[last_i] + @as(u32, @intCast(slices[last_i].len - 1)), temp, top_k, repeat_penalty);
 
-        const ev = self.submitMultiPrefillAsync(slot, bases, slices, true);
+        const ev = self.submitMultiPrefillAsync(cb_slot, bases, slices, true);
         self.waitEvent(ev);
         return self.ctrl.out_token;
     }
 
-    /// Pre-encode all 24 layers + LM-Head + Sampler into `cmd_bufs[slot]` on CPU while GPU runs the previous token
-    pub fn preEncodeDecode(self: *Metal4Engine, slot: usize, pos: u32) void {
+    // ------------------------------------------------------------------------
+    // Profile 1: `B = 1` Zero-SRAM Shift-Free GEMV Decode (Peak Single-Agent)
+    // ------------------------------------------------------------------------
+    pub fn preEncodeDecode(self: *Metal4Engine, cb_slot: usize, pos: u32) void {
         const pool = m4.objc_autoreleasePoolPush();
         defer m4.objc_autoreleasePoolPop(pool);
-        msg0(void, self.allocators[slot], "reset");
-        msg1(void, self.cmd_bufs[slot], "beginCommandBufferWithAllocator:", self.allocators[slot]);
-        const enc = msg0(Id, self.cmd_bufs[slot], "computeCommandEncoder");
-        msg3(
-            void,
-            enc,
-            "barrierAfterQueueStages:beforeStages:visibilityOptions:",
-            MTLStageDispatch,
-            MTLStageDispatch,
-            MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias,
-        );
+        msg0(void, self.allocators[cb_slot], "reset");
+        msg1(void, self.cmd_bufs[cb_slot], "beginCommandBufferWithAllocator:", self.allocators[cb_slot]);
+        const enc = msg0(Id, self.cmd_bufs[cb_slot], "computeCommandEncoder");
+        msg3(void, enc, "barrierAfterQueueStages:beforeStages:visibilityOptions:", MTLStageDispatch, MTLStageDispatch, MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias);
 
-        encDispatch(enc, self.pso_dec_embed, self.arg_tables[0][0][0], 1, 256);
+        encDispatch(enc, self.pso_dec_embed, self.arg_tables[cb_slot][0][0], 1, 256);
         encBarrier(enc);
 
         for (0..gguf.N_LAYERS) |il| {
-            const at = self.arg_tables[0][0][il];
-
+            const at = self.arg_tables[cb_slot][0][il];
             if (self.layer_kinds[il] == gguf.LAYER_SHORTCONV) {
                 encDispatch(enc, self.pso_dec_sc_in, at, 384, 64);
                 encBarrier(enc);
@@ -891,32 +976,33 @@ pub const Metal4Engine = struct {
             encBarrier(enc);
         }
 
-        encDispatch(enc, self.pso_dec_lmhead, self.arg_tables[0][0][0], 256, 128);
+        encDispatch(enc, self.pso_dec_lmhead, self.arg_tables[cb_slot][0][0], 256, 128);
         encBarrier(enc);
-        encDispatch(enc, self.pso_dec_sample, self.arg_tables[0][0][0], 1, 256);
+        encDispatch(enc, self.pso_dec_sample, self.arg_tables[cb_slot][0][0], 1, 256);
 
         msg0(void, enc, "endEncoding");
-        msg0(void, self.cmd_bufs[slot], "endCommandBuffer");
+        msg0(void, self.cmd_bufs[cb_slot], "endCommandBuffer");
     }
 
-    /// Populate `KernelCtrl` and submit pre-encoded `cmd_bufs[slot]` (fast)
     pub fn submitPreEncodedDecode(
         self: *Metal4Engine,
-        slot: usize,
+        cb_slot: usize,
         pos: u32,
         token_id: u32,
         temp: f32,
         top_k: u32,
         repeat_penalty: f32,
     ) u64 {
+        self.pool.ensureWritableRange(self.active_slot, pos, 1) catch @panic("KV OOM during decode");
+        self.bindSingleSlotBank(cb_slot, self.active_slot);
         self.recordToken(pos, token_id);
         self.ctrl.token_ids[0] = token_id;
         self.ctrl.base_pos = pos;
         self.ctrl.batch_len = 1;
         self.ctrl.sample_last = 1;
-        self.populateSamplingCtrl(pos, temp, top_k, repeat_penalty);
+        self.populateSamplingCtrl(self.active_slot, pos, temp, top_k, repeat_penalty);
 
-        var bufs = [1]Id{self.cmd_bufs[slot]};
+        var bufs = [1]Id{self.cmd_bufs[cb_slot]};
         msg2(void, self.queue, "commit:count:", @as(*const [1]Id, &bufs), @as(usize, 1));
 
         self.event_counter += 1;
@@ -925,8 +1011,8 @@ pub const Metal4Engine = struct {
         return target_val;
     }
 
-    pub fn discardPreEncodedDecode(self: *Metal4Engine, slot: usize) void {
-        m4.discardCommandBuffer(self.device, &self.cmd_bufs[slot]);
+    pub fn discardPreEncodedDecode(self: *Metal4Engine, cb_slot: usize) void {
+        m4.discardCommandBuffer(self.device, &self.cmd_bufs[cb_slot]);
     }
 
     pub fn waitDecode(self: *Metal4Engine, target_val: u64) u32 {
@@ -943,10 +1029,218 @@ pub const Metal4Engine = struct {
         return self.waitDecode(ev);
     }
 
+    // ------------------------------------------------------------------------
+    // Dynamic 3-Tier Batched Decode (isolated register files per tier!):
+    //   B = 1      -> Zero-SRAM 8-row Shift-Free GEMV (`pso_dec_*`)
+    //   B = 2      -> Zero-SRAM 4-row MV-GEMV B=2 (`pso_mv_b2_*`, 8 acc/thread)
+    //   B = 3..4   -> Zero-SRAM 4-row MV-GEMV B=4 (`pso_mv_b4_*`, 16 acc/thread)
+    //   B = 5..32  -> Register-Direct `simdgroup_matrix` MMA (`pso_bdec_*`)
+    //   B > 32     -> Micro-batched in chunks of 32
+    // ------------------------------------------------------------------------
+    pub const MV_MAX_B: usize = 4;
+
+    pub fn submitDecodeBatchChunk(self: *Metal4Engine, cb_slot: usize, items: []const DecodeItem) !u64 {
+        assert(items.len >= 1 and items.len <= MAX_EXEC_B);
+        if (items.len == 1) {
+            const it = items[0];
+            self.active_slot = it.slot_idx;
+            self.preEncodeDecode(cb_slot, it.pos);
+            return self.submitPreEncodedDecode(cb_slot, it.pos, it.token_id, it.temp, it.top_k, it.repeat_penalty);
+        }
+
+        try self.ensureBdecWork();
+        const B: usize = items.len;
+        const use_mv = (B <= MV_MAX_B);
+        const use_b2 = (B == 2);
+        const n_splits: u32 = if (B <= 16) 16 else 8;
+        const b = self.pool.bank(cb_slot);
+        b.batch_len = @intCast(B);
+        b.n_splits = n_splits;
+        b._pad0 = if (use_mv) 1 else 0; // tells LM-head where sx_h lives (OFF_WORK vs OFF_NORM)
+        self.chunk_ctrls[cb_slot][0].batch_len = @intCast(B);
+
+        var max_pos: u32 = 0;
+        var all_greedy = true;
+        for (items, 0..) |it, i| {
+            try self.pool.ensureWritableRange(it.slot_idx, it.pos, 1);
+            self.recordTokenSlot(it.slot_idx, it.pos, it.token_id);
+            const sl = &self.pool.slots[it.slot_idx];
+            var d = &b.slots[i];
+            d.swa_gpu = sl.swaGpu();
+            d.conv_gpu = sl.convGpu();
+            d.pt_gpu = sl.ptGpu();
+            d.token_id = it.token_id;
+            d.pos = it.pos;
+            d.top_k = if (it.top_k == 0) 50 else @min(it.top_k, 64);
+            d.temp = it.temp;
+            d.repeat_penalty = it.repeat_penalty;
+            self.rng_counter +%= 0x9E3779B9;
+            d.rng_seed = self.rng_counter ^ it.pos ^ (@as(u32, @intCast(i)) *% 2654435761);
+            d.n_recent = sl.prefix.recent(&d.recent_tokens);
+            d.out_token = 0;
+            if (it.pos > max_pos) max_pos = it.pos;
+            if (d.temp > 1e-6 and d.top_k > 1) all_greedy = false;
+        }
+
+        const pool = m4.objc_autoreleasePoolPush();
+        defer m4.objc_autoreleasePoolPop(pool);
+        msg0(void, self.allocators[cb_slot], "reset");
+        msg1(void, self.cmd_bufs[cb_slot], "beginCommandBufferWithAllocator:", self.allocators[cb_slot]);
+        const enc = msg0(Id, self.cmd_bufs[cb_slot], "computeCommandEncoder");
+        msg3(void, enc, "barrierAfterQueueStages:beforeStages:visibilityOptions:", MTLStageDispatch, MTLStageDispatch, MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias);
+
+        if (use_mv) {
+            // Tier 2: Zero-SRAM Shift-Free Multi-Vector GEMV (B=2 isolated / B=3..4 isolated)
+            const p_sc_in = if (use_b2) self.pso_mv_b2_sc_in else self.pso_mv_b4_sc_in;
+            const p_lin_out = if (use_b2) self.pso_mv_b2_lin_out else self.pso_mv_b4_lin_out;
+            const p_qkvg = if (use_b2) self.pso_mv_b2_attn_qkvg else self.pso_mv_b4_attn_qkvg;
+            const p_swiglu = if (use_b2) self.pso_mv_b2_swiglu else self.pso_mv_b4_swiglu;
+            const p_ffn_dn = if (use_b2) self.pso_mv_b2_ffn_down else self.pso_mv_b4_ffn_down;
+
+            encDispatch(enc, self.pso_mv_embed, self.arg_tables[cb_slot][0][0], B, 256);
+            encBarrier(enc);
+
+            for (0..gguf.N_LAYERS) |il| {
+                const at = self.arg_tables[cb_slot][0][il];
+                if (self.layer_kinds[il] == gguf.LAYER_SHORTCONV) {
+                    encDispatch(enc, p_sc_in, at, 768, 64);
+                    encBarrier(enc);
+                    encDispatch(enc, self.pso_mv_sc_state, at, B * 32, 64);
+                    encBarrier(enc);
+                    encDispatch(enc, p_lin_out, at, 256, 64);
+                    encBarrier(enc);
+                } else {
+                    encDispatch(enc, p_qkvg, at, 386, 64);
+                    encBarrier(enc);
+                    encDispatch(enc, self.pso_mv_attn_qknorm, at, B, 256);
+                    encBarrier(enc);
+                    if (max_pos >= 512 and self.layer_kinds[il] == gguf.LAYER_ATTN_GLOBAL) {
+                        encDispatch(enc, self.pso_mv_attn_gqa_split, at, B * 4 * @as(usize, n_splits), 128);
+                        encBarrier(enc);
+                        encDispatch(enc, self.pso_mv_attn_gqa_reduce, at, B * 2, 256);
+                        encBarrier(enc);
+                    } else {
+                        encDispatch(enc, self.pso_mv_attn_gqa_fused, at, B * 4, 256);
+                        encBarrier(enc);
+                    }
+                    encDispatch(enc, p_lin_out, at, 256, 64);
+                    encBarrier(enc);
+                }
+
+                encDispatch(enc, self.pso_mv_post_attn, at, B, 256);
+                encBarrier(enc);
+                encDispatch(enc, p_swiglu, at, 1920, 64);
+                encBarrier(enc);
+                encDispatch(enc, p_ffn_dn, at, 256, 64);
+                encBarrier(enc);
+                encDispatch(enc, self.pso_mv_post_ffn, at, B, 256);
+                encBarrier(enc);
+            }
+        } else {
+            // Tier 3: Register-Direct simdgroup_matrix MMA (B = 9..32)
+            encDispatch(enc, self.pso_bdec_embed, self.arg_tables[cb_slot][0][0], B, 256);
+            encBarrier(enc);
+
+            for (0..gguf.N_LAYERS) |il| {
+                const at = self.arg_tables[cb_slot][0][il];
+                if (self.layer_kinds[il] == gguf.LAYER_SHORTCONV) {
+                    encDispatch(enc, self.pso_bdec_sc_in, at, 128, 128);
+                    encBarrier(enc);
+                    encDispatch(enc, self.pso_pre_lin_out, at, 128, 128);
+                    encBarrier(enc);
+                } else {
+                    encDispatch(enc, self.pso_bdec_attn_qkvg, at, 97, 128);
+                    encBarrier(enc);
+                    encDispatch(enc, self.pso_bdec_attn_qknorm, at, B, 256);
+                    encBarrier(enc);
+                    if (max_pos >= 512 and self.layer_kinds[il] == gguf.LAYER_ATTN_GLOBAL) {
+                        encDispatch(enc, self.pso_bdec_attn_gqa_split, at, B * 4 * @as(usize, n_splits), 128);
+                        encBarrier(enc);
+                        encDispatch(enc, self.pso_bdec_attn_gqa_reduce, at, B * 2, 256);
+                        encBarrier(enc);
+                    } else {
+                        encDispatch(enc, self.pso_bdec_attn_gqa_fused, at, B * 4, 256);
+                        encBarrier(enc);
+                    }
+                    encDispatch(enc, self.pso_pre_lin_out, at, 128, 128);
+                    encBarrier(enc);
+                }
+
+                encDispatch(enc, self.pso_pre_post_attn, at, B, 256);
+                encBarrier(enc);
+                encDispatch(enc, self.pso_pre_swiglu, at, 240, 128);
+                encBarrier(enc);
+                encDispatch(enc, self.pso_pre_ffn_down, at, 128, 128);
+                encBarrier(enc);
+                encDispatch(enc, self.pso_bdec_post_ffn, at, B, 256);
+                encBarrier(enc);
+            }
+        }
+
+        const n_lm_tiles = (B + 7) / 8;
+        const pso_lm = if (all_greedy and B <= 4) self.pso_bdec_lmhead_g4 else self.pso_bdec_lmhead;
+        encDispatch2D(enc, pso_lm, self.arg_tables[cb_slot][0][0], 256, n_lm_tiles, 128);
+        encBarrier(enc);
+        encDispatch(enc, self.pso_bdec_sample, self.arg_tables[cb_slot][0][0], B, 256);
+
+        msg0(void, enc, "endEncoding");
+        msg0(void, self.cmd_bufs[cb_slot], "endCommandBuffer");
+
+        var bufs = [1]Id{self.cmd_bufs[cb_slot]};
+        msg2(void, self.queue, "commit:count:", @as(*const [1]Id, &bufs), @as(usize, 1));
+
+        self.event_counter += 1;
+        const target_val = self.event_counter;
+        msg2(void, self.queue, "signalEvent:value:", self.shared_event, target_val);
+        return target_val;
+    }
+
+    pub fn finishDecodeBatchChunk(self: *Metal4Engine, cb_slot: usize, ev: u64, count: usize, out_tokens: []u32) void {
+        assert(count >= 1 and count <= MAX_EXEC_B and out_tokens.len >= count);
+        self.waitEvent(ev);
+        if (count == 1) {
+            out_tokens[0] = self.ctrl.out_token;
+            assert(out_tokens[0] < gguf.N_VOCAB_TOTAL);
+            return;
+        }
+        const b = self.pool.bank(cb_slot);
+        for (0..count) |i| {
+            const tok = b.slots[i].out_token;
+            assert(tok < gguf.N_VOCAB_TOTAL);
+            out_tokens[i] = tok;
+        }
+    }
+
+    /// Execute a full decode step for arbitrary `B` (automatically chooses `B=1` GEMV, `B=2..32` MMA, or micro-batches by 32).
+    pub fn decodeBatchStep(self: *Metal4Engine, items: []const DecodeItem, out_tokens: []u32) !void {
+        assert(items.len == out_tokens.len and items.len >= 1);
+        var off: usize = 0;
+        var cb: usize = 0;
+        while (off < items.len) {
+            const n = @min(MAX_EXEC_B, items.len - off);
+            const ev = try self.submitDecodeBatchChunk(cb, items[off .. off + n]);
+            self.finishDecodeBatchChunk(cb, ev, n, out_tokens[off .. off + n]);
+            off += n;
+            cb ^= 1;
+        }
+    }
+
     pub fn auditLastTopK(self: *const Metal4Engine) m4.sampling_audit.Result {
         const k: usize = if (self.ctrl.temp <= 1e-6) 1 else self.ctrl.top_k;
         const sx: *const [gguf.D_MODEL]f16 = @ptrCast(@alignCast(self.scratch_ptr + sxh));
         const cands: [*]const m4.sampling_audit.Pair = @ptrCast(@alignCast(self.scratch_ptr + scratch.offsets[3]));
         return m4.sampling_audit.compare(gguf.D_MODEL, self.gguf_ptr + self.ctrl.tok_embd_off, gguf.N_VOCAB_ACTIVE, sx, cands[0 .. 256 * k], k, self.ctrl.out_token, 0, self.ctrl.repeat_penalty, self.ctrl.recent_tokens[0..self.ctrl.n_recent]);
+    }
+
+    pub fn auditBatchedTopK(self: *const Metal4Engine, cb_slot: usize, batch_idx: usize) m4.sampling_audit.Result {
+        const bank = self.pool.bank(cb_slot);
+        const sl = &bank.slots[batch_idx];
+        const k: usize = if (sl.temp <= 1e-6 or sl.top_k <= 1) 1 else @min(sl.top_k, 64);
+        const sx_off = if (bank._pad0 != 0) scratch.offsets[3] else scratch.offsets[2];
+        const sx_base: [*]const f16 = @ptrCast(@alignCast(self.scratch_ptr + sx_off));
+        const sx: *const [gguf.D_MODEL]f16 = @ptrCast(sx_base + batch_idx * gguf.D_MODEL);
+        const all_cands: [*]const m4.sampling_audit.Pair = @ptrCast(@alignCast(self.bdec_work_ptr.? + kv_pool.BDEC_SPLIT_BYTES));
+        const cands = all_cands + batch_idx * (256 * 64);
+        return m4.sampling_audit.compare(gguf.D_MODEL, self.gguf_ptr + self.ctrl.tok_embd_off, gguf.N_VOCAB_ACTIVE, sx, cands[0 .. 256 * k], k, sl.out_token, 0, sl.repeat_penalty, sl.recent_tokens[0..sl.n_recent]);
     }
 };

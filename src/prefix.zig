@@ -56,7 +56,28 @@ pub const Prefix = struct {
         return @intCast(n);
     }
 
-    fn digest(tokens: []const u32) Digest {
+    pub fn matchFull(prompt: []const u32, pos: u32, block_digests: []const Digest, tail_digest: Digest) bool {
+        if (pos == 0 or pos >= prompt.len) return false;
+        const full_blocks: usize = pos / block;
+        if (full_blocks > block_digests.len) return false;
+        for (0..full_blocks) |bi| {
+            if (!std.mem.eql(u8, &block_digests[bi], &digest(prompt[bi * block ..][0..block]))) return false;
+        }
+        const rem = pos % block;
+        if (rem > 0) {
+            if (!std.mem.eql(u8, &tail_digest, &digest(prompt[full_blocks * block ..][0..rem]))) return false;
+        }
+        return true;
+    }
+
+    pub fn restoreFrom(self: *Prefix, prompt: []const u32, pos: u32, block_digests: []const Digest) void {
+        const full_blocks: usize = pos / block;
+        if (full_blocks > 0) @memcpy(self.digests[0..full_blocks], block_digests[0..full_blocks]);
+        self.len = pos;
+        for (pos -| ring_len..pos) |i| self.tail[i % ring_len] = prompt[i];
+    }
+
+    pub fn digest(tokens: []const u32) Digest {
         var out: Digest = undefined;
         std.crypto.hash.Blake3.hash(std.mem.sliceAsBytes(tokens), &out, .{});
         return out;

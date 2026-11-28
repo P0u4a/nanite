@@ -39,10 +39,11 @@ fn maxPayload(max_seq: u32) usize {
 }
 
 const CliConfig = struct {
-    mode: enum { serve, bench, client, parity } = .serve,
+    mode: enum { serve, bench, client, parity, batch } = .serve,
     model_path: ?[*:0]const u8 = null,
     port: u16 = 8080,
     max_seq: u32 = 8192,
+    max_slots: u32 = 64,
     client_prompt: []const u8 = "What is 2 + 2?",
 };
 
@@ -65,7 +66,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     g_slab.tokenizer.initInPlace(&model);
     const t2 = nowNs();
-    try g_slab.engine.initInPlace(&model, cfg.max_seq);
+    if (comptime arch.SUPPORTS_BATCHING) {
+        try g_slab.engine.initInPlaceWithSlots(&model, cfg.max_seq, cfg.max_slots);
+    } else {
+        try g_slab.engine.initInPlace(&model, cfg.max_seq);
+    }
     const t3 = nowNs();
 
     printBootSummary(model.file_size, cfg.max_seq, t0, t1, t2, t3);
@@ -73,7 +78,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     switch (cfg.mode) {
         .bench => try runDiagnostics(false),
         .parity => try runDiagnostics(true),
-        .serve => try runServer(cfg.port),
+        .batch => if (comptime arch.SUPPORTS_BATCHING) try runBatchBenchmarkSuite() else return error.BatchingUnsupported,
+        .serve => if (comptime arch.SUPPORTS_BATCHING) try runBatchedServer(cfg.port, cfg.max_slots) else try runServer(cfg.port),
         .client => unreachable,
     }
 }
@@ -89,6 +95,8 @@ fn parseCliArgs(argv: []const [*:0]const u8) !CliConfig {
             cfg.mode = .bench;
         } else if (std.mem.eql(u8, arg, "check") or std.mem.eql(u8, arg, "parity")) {
             cfg.mode = .parity;
+        } else if (std.mem.eql(u8, arg, "batch")) {
+            cfg.mode = .batch;
         } else if (std.mem.eql(u8, arg, "client")) {
             cfg.mode = .client;
         } else if (std.mem.eql(u8, arg, "--model") or std.mem.eql(u8, arg, "-m")) {
@@ -104,6 +112,11 @@ fn parseCliArgs(argv: []const [*:0]const u8) !CliConfig {
             if (i + 1 < argv.len) {
                 i += 1;
                 cfg.max_seq = try std.fmt.parseUnsigned(u32, std.mem.span(argv[i]), 10);
+            }
+        } else if (std.mem.eql(u8, arg, "--max-slots") or std.mem.eql(u8, arg, "-s")) {
+            if (i + 1 < argv.len) {
+                i += 1;
+                cfg.max_slots = try std.fmt.parseUnsigned(u32, std.mem.span(argv[i]), 10);
             }
         } else if (arg.len > 0 and arg[0] != '-' and cfg.mode == .client) {
             cfg.client_prompt = arg;
@@ -161,8 +174,19 @@ fn writeAllFd(fd: c.fd_t, data: []const u8) bool {
     var off: usize = 0;
     while (off < data.len) {
         const rc = c.write(fd, data.ptr + off, data.len - off);
-        if (rc <= 0) return false;
-        off += @intCast(rc);
+        if (rc > 0) {
+            off += @intCast(rc);
+            continue;
+        }
+        if (rc == 0) return false;
+        const err = c._errno().*;
+        if (err == @intFromEnum(c.E.INTR)) continue;
+        if (err == @intFromEnum(c.E.AGAIN)) {
+            var p: [1]c.pollfd = .{.{ .fd = fd, .events = c.POLL.OUT, .revents = 0 }};
+            if (c.poll(&p, 1, 2000) <= 0) return false;
+            continue;
+        }
+        return false;
     }
     return true;
 }
@@ -1156,4 +1180,858 @@ fn runThroughputBench() !void {
         const st = try executeRequest(&g_slab.parsed_req, &dummy, Noop.f, null, null);
         printStats(s.label, st);
     }
+}
+
+
+// ============================================================================
+// Continuous-Batching Multi-Slot NNT1 Server + Batched Parity/Speed Benchmarks
+// (Compiled only when arch.SUPPORTS_BATCHING == true; zero impact on Gemma 4)
+// ============================================================================
+const ClientPhase = enum {
+    free,
+    idle,
+    reading_hdr,
+    reading_payload,
+    queued,
+    prefilling,
+    decoding,
+};
+
+const ServerClient = struct {
+    phase: ClientPhase = .free,
+    fd: c.fd_t = -1,
+    last_active: u64 = 0,
+    read_deadline: u64 = 0,
+    requests: u32 = 0,
+
+    hdr: wire.RequestHeader = undefined,
+    hdr_got: usize = 0,
+    req_ws: ?Workspace = null,
+    payload: []u8 = &.{},
+    payload_got: usize = 0,
+    parsed: wire.ParsedRequest = undefined,
+
+    tok_ws: ?Workspace = null,
+    tokens: []u32 = &.{},
+    prompt_len: usize = 0,
+    marks: proto.TemplateMarks = .{},
+    max_gen: u32 = 0,
+    rep_pen: f32 = 1.0,
+    parser: proto.StreamParser = undefined,
+    emitter: SocketEmitter = .{ .fd = -1 },
+
+    kv_slot: usize = 0,
+    prefill_started: bool = false,
+    prefill_cur: usize = 0,
+    cached_reused: u32 = 0,
+    prefill_start_ns: u64 = 0,
+    prefill_ns: u64 = 0,
+    decode_start_ns: u64 = 0,
+    cur_pos: u32 = 0,
+    cur_tok: u32 = 0,
+    gen_count: u32 = 0,
+
+    fn releaseWorkspaces(self: *ServerClient) void {
+        if (self.req_ws) |w| {
+            w.close();
+            self.req_ws = null;
+        }
+        if (self.tok_ws) |w| {
+            w.close();
+            self.tok_ws = null;
+        }
+    }
+
+    fn closeConn(self: *ServerClient, now: u64) void {
+        if (self.phase == .prefilling or self.phase == .decoding) {
+            if (comptime arch.SUPPORTS_BATCHING) g_slab.engine.releaseSlot(self.kv_slot, now);
+        }
+        self.releaseWorkspaces();
+        if (self.fd >= 0) _ = c.close(self.fd);
+        self.* = .{};
+    }
+
+    fn finishToIdle(self: *ServerClient, now: u64) void {
+        if (self.phase == .prefilling or self.phase == .decoding) {
+            if (comptime arch.SUPPORTS_BATCHING) g_slab.engine.releaseSlot(self.kv_slot, now);
+        }
+        self.releaseWorkspaces();
+        if (self.emitter.write_failed or self.requests >= max_requests) {
+            if (self.fd >= 0) _ = c.close(self.fd);
+            self.* = .{};
+            return;
+        }
+        self.phase = .idle;
+        self.last_active = now;
+        self.hdr_got = 0;
+        self.payload_got = 0;
+        self.prefill_started = false;
+    }
+};
+
+fn readNonBlockChunk(fd: c.fd_t, dst: []u8, got: *usize) enum { pending, done, closed } {
+    while (got.* < dst.len) {
+        const n = c.read(fd, dst.ptr + got.*, dst.len - got.*);
+        if (n > 0) {
+            got.* += @intCast(n);
+            continue;
+        }
+        if (n == 0) return .closed;
+        const err = c._errno().*;
+        if (err == @intFromEnum(c.E.INTR)) continue;
+        if (err == @intFromEnum(c.E.AGAIN)) return .pending;
+        return .closed;
+    }
+    return .done;
+}
+
+fn stepSinglePrefillChunk(cl: *ServerClient) !struct { finished: bool, first_tok: u32 } {
+    if (comptime !arch.SUPPORTS_BATCHING) unreachable;
+    const prompt = cl.tokens[0..cl.prompt_len];
+    g_slab.engine.setActiveSlot(cl.kv_slot);
+
+    if (!cl.prefill_started) {
+        cl.prefill_start_ns = nowNs();
+        cl.cached_reused = g_slab.engine.preparePrefixReuseSlot(cl.kv_slot, prompt);
+        cl.prefill_cur = @intCast(cl.cached_reused);
+        cl.prefill_started = true;
+    }
+
+    const sys_end: usize = cl.marks.system_end_pos;
+    const thk_end: usize = cl.marks.last_asst_think_pos;
+    const temp = cl.hdr.temp;
+    const top_k = cl.hdr.top_k;
+    const rep_pen = cl.rep_pen;
+    var first_tok: u32 = 0;
+
+    const remaining = prompt.len - cl.prefill_cur;
+    if (remaining == 1) {
+        first_tok = g_slab.engine.decodeStep(@intCast(cl.prefill_cur), prompt[cl.prefill_cur], temp, top_k, rep_pen);
+        cl.prefill_cur = prompt.len;
+    } else if (remaining > metal4.EPH_THRESHOLD_B and g_slab.engine.acquireEphemeralScratch(remaining)) {
+        defer g_slab.engine.releaseEphemeralScratch();
+        const eph_max: usize = @intCast(g_slab.engine.eph_b_stride);
+        var next_stop: usize = @min(cl.prefill_cur + eph_max, prompt.len);
+        if (sys_end > cl.prefill_cur and sys_end < next_stop) next_stop = sys_end;
+        if (thk_end > cl.prefill_cur and thk_end < next_stop) next_stop = thk_end;
+
+        if (next_stop == prompt.len) {
+            first_tok = g_slab.engine.prefillEphSampleSlot(0, @intCast(cl.prefill_cur), prompt[cl.prefill_cur..next_stop], temp, top_k, rep_pen);
+        } else {
+            const ev = g_slab.engine.prefillEphAsync(0, @intCast(cl.prefill_cur), prompt[cl.prefill_cur..next_stop]);
+            g_slab.engine.waitEvent(ev);
+        }
+        cl.prefill_cur = next_stop;
+    } else {
+        var slices: [metal4.MAX_CHUNKS_PER_CB][]const u32 = undefined;
+        var bases: [metal4.MAX_CHUNKS_PER_CB]u32 = undefined;
+        var n_ch: usize = 0;
+        var scan: usize = cl.prefill_cur;
+        while (n_ch < metal4.MAX_CHUNKS_PER_CB and scan < prompt.len) {
+            if (prompt.len - scan == 1 and n_ch > 0) break;
+            var next_stop: usize = @min(scan + metal4.PREFILL_MAX_B, prompt.len);
+            if (sys_end > scan and sys_end < next_stop) next_stop = sys_end;
+            if (thk_end > scan and thk_end < next_stop) next_stop = thk_end;
+            slices[n_ch] = prompt[scan..next_stop];
+            bases[n_ch] = @intCast(scan);
+            n_ch += 1;
+            scan = next_stop;
+            if ((sys_end > 0 and scan == sys_end) or (thk_end > 0 and scan == thk_end)) break;
+        }
+        if (scan == prompt.len) {
+            first_tok = g_slab.engine.prefillMultiSampleSlot(0, bases[0..n_ch], slices[0..n_ch], temp, top_k, rep_pen);
+        } else {
+            const ev = g_slab.engine.prefillMultiAsync(0, bases[0..n_ch], slices[0..n_ch]);
+            g_slab.engine.waitEvent(ev);
+        }
+        cl.prefill_cur = scan;
+    }
+
+    if (sys_end > 0 and cl.prefill_cur == sys_end) {
+        g_slab.engine.saveConvCheckpointSlot(cl.kv_slot, @intCast(cl.prefill_cur), 1);
+    }
+    if (thk_end > 0 and cl.prefill_cur == thk_end) {
+        g_slab.engine.saveConvCheckpointSlot(cl.kv_slot, @intCast(cl.prefill_cur), 2);
+    }
+
+    return .{ .finished = (cl.prefill_cur == prompt.len), .first_tok = first_tok };
+}
+
+fn runBatchedServer(port: u16, max_slots_opt: u32) !void {
+    if (comptime !arch.SUPPORTS_BATCHING) unreachable;
+    const listen_fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    if (listen_fd < 0) return error.SocketCreateFailed;
+    defer _ = c.close(listen_fd);
+
+    var one: c_int = 1;
+    _ = c.setsockopt(listen_fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int));
+
+    var addr: c.sockaddr.in = .{
+        .len = @sizeOf(c.sockaddr.in),
+        .family = c.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = loopback,
+        .zero = @splat(0),
+    };
+    const max_slots: usize = @max(1, @min(if (max_slots_opt == 0) 64 else max_slots_opt, 256));
+    const max_conns: usize = @max(32, @min(max_slots * 2, 256));
+
+    if (c.bind(listen_fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) < 0) return error.BindFailed;
+    if (c.listen(listen_fd, @intCast(max_conns)) < 0) return error.ListenFailed;
+    printStdout("[nanite] Listening on 127.0.0.1:{d} (NNT1 continuous batching, up to {d} dynamic slots)\n", .{ port, max_slots });
+
+    const srv_bytes = max_conns * (@sizeOf(ServerClient) + @sizeOf(c.pollfd) + @sizeOf(metal4.DecodeItem) + @sizeOf(u32) + @sizeOf(usize)) + 4096;
+    const srv_ws = try Workspace.open(srv_bytes);
+    defer srv_ws.close();
+    var raw: []u8 = srv_ws.bytes;
+    const clients = Workspace.take(ServerClient, &raw, max_conns);
+    const pfds = Workspace.take(c.pollfd, &raw, 1 + max_conns);
+    const dec_items = Workspace.take(metal4.DecodeItem, &raw, max_conns);
+    const dec_out = Workspace.take(u32, &raw, max_conns);
+    const dec_cidx = Workspace.take(usize, &raw, max_conns);
+    for (clients) |*cl| cl.* = .{};
+
+    const nonblock_flag: c_int = @bitCast(c.O{ .NONBLOCK = true });
+    var last_work_ns: u64 = nowNs();
+
+    while (true) {
+        var has_active = false;
+        pfds[0] = .{ .fd = listen_fd, .events = c.POLL.IN, .revents = 0 };
+        for (clients, 0..) |cl, i| {
+            if (cl.phase == .free) {
+                pfds[1 + i] = .{ .fd = -1, .events = 0, .revents = 0 };
+                continue;
+            }
+            if (cl.phase == .queued or cl.phase == .prefilling or cl.phase == .decoding) {
+                has_active = true;
+                pfds[1 + i] = .{ .fd = cl.fd, .events = 0, .revents = 0 };
+            } else {
+                pfds[1 + i] = .{ .fd = cl.fd, .events = c.POLL.IN, .revents = 0 };
+            }
+        }
+
+        const timeout_ms: c_int = if (has_active) 0 else 1000;
+        const prc = c.poll(pfds.ptr, @intCast(1 + max_conns), timeout_ms);
+        const now = nowNs();
+
+        // 1. Accept new TCP clients
+        if (prc > 0 and (pfds[0].revents & c.POLL.IN != 0)) {
+            while (true) {
+                const fd = c.accept(listen_fd, null, null);
+                if (fd < 0) break;
+                var placed = false;
+                for (clients) |*cl| {
+                    if (cl.phase != .free) continue;
+                    _ = c.setsockopt(fd, c.IPPROTO.TCP, 1, &one, @sizeOf(c_int)); // TCP_NODELAY
+                    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+                    const cur_fl = c.fcntl(fd, c.F.GETFL, @as(c_int, 0));
+                    if (cur_fl >= 0) _ = c.fcntl(fd, c.F.SETFL, cur_fl | nonblock_flag);
+                    cl.* = .{
+                        .phase = .idle,
+                        .fd = fd,
+                        .last_active = now,
+                        .emitter = .{ .fd = fd },
+                    };
+                    placed = true;
+                    break;
+                }
+                if (!placed) _ = c.close(fd);
+                // Check if another connection is queued without blocking
+                var lp: [1]c.pollfd = .{.{ .fd = listen_fd, .events = c.POLL.IN, .revents = 0 }};
+                if (c.poll(&lp, 1, 0) <= 0) break;
+            }
+        }
+
+        // 2. Progress non-blocking reads & handle disconnects/timeouts
+        for (clients, 0..) |*cl, i| {
+            if (cl.phase == .free) continue;
+            const rev = if (prc > 0) pfds[1 + i].revents else 0;
+            if (rev & (c.POLL.ERR | c.POLL.HUP | c.POLL.NVAL) != 0 and (rev & c.POLL.IN == 0)) {
+                cl.closeConn(now);
+                continue;
+            }
+
+            switch (cl.phase) {
+                .idle => {
+                    if (rev & c.POLL.IN != 0) {
+                        cl.phase = .reading_hdr;
+                        cl.hdr_got = 0;
+                        cl.read_deadline = now + read_timeout_ns;
+                        cl.requests += 1;
+                    } else if (now -| cl.last_active >= idle_timeout_ns) {
+                        cl.closeConn(now);
+                        continue;
+                    }
+                },
+                .reading_hdr, .reading_payload => {
+                    if (now >= cl.read_deadline) {
+                        cl.closeConn(now);
+                        continue;
+                    }
+                },
+                else => continue,
+            }
+
+            if (cl.phase == .reading_hdr) {
+                const st = readNonBlockChunk(cl.fd, std.mem.asBytes(&cl.hdr), &cl.hdr_got);
+                if (st == .closed) {
+                    cl.closeConn(now);
+                    continue;
+                }
+                if (st == .pending) continue;
+                if (!std.mem.eql(u8, &cl.hdr.magic, &wire.MAGIC)) {
+                    cl.closeConn(now);
+                    continue;
+                }
+                cl.emitter = .{ .fd = cl.fd };
+                const max_seq = g_slab.engine.max_seq;
+                if (cl.hdr.payload_bytes > maxPayload(max_seq)) {
+                    cl.emitter.emitError(error.PayloadTooLarge);
+                    cl.closeConn(now);
+                    continue;
+                }
+                if (cl.hdr.flags & wire.FLAG_INFO != 0 and cl.hdr.payload_bytes == 0 and cl.hdr.n_msgs == 0 and cl.hdr.flags == wire.FLAG_INFO) {
+                    const info = [6]u32{ arch.WIRE_ARCH, max_seq, arch.MODEL_MAX_SEQ, @intCast(maxPayload(max_seq)), wire.MAX_MESSAGES, wire.MAX_TOOLS };
+                    SocketEmitter.emit(&cl.emitter, .info, std.mem.asBytes(&info));
+                    cl.finishToIdle(now);
+                    continue;
+                }
+                const n: usize = cl.hdr.payload_bytes;
+                const nt: usize = @min(wire.MAX_TOOLS, n / 8);
+                const nm: usize = @min(wire.MAX_MESSAGES, if (cl.hdr.flags & wire.FLAG_EXTENDED_MESSAGES != 0) n / 12 else cl.hdr.n_msgs);
+                const nc: usize = @min(wire.MAX_CALLS, n / 4);
+                const np: usize = @min(wire.MAX_PARAMS, n / 6);
+                const needed: usize = n + nt * @sizeOf(wire.ToolSpec) + nm * @sizeOf(wire.MessageView) + nc * @sizeOf(wire.ToolCallView) + np * @sizeOf(wire.ToolParamView) + 64;
+                cl.req_ws = Workspace.open(needed) catch |err| {
+                    cl.emitter.emitError(err);
+                    cl.closeConn(now);
+                    continue;
+                };
+                var bytes: []u8 = cl.req_ws.?.bytes;
+                cl.parsed = .{
+                    .hdr = cl.hdr,
+                    .tools = Workspace.take(wire.ToolSpec, &bytes, nt),
+                    .msgs = Workspace.take(wire.MessageView, &bytes, nm),
+                    .tool_calls = Workspace.take(wire.ToolCallView, &bytes, nc),
+                    .tool_params = Workspace.take(wire.ToolParamView, &bytes, np),
+                };
+                cl.payload = Workspace.take(u8, &bytes, n);
+                cl.payload_got = 0;
+                cl.phase = .reading_payload;
+            }
+
+            if (cl.phase == .reading_payload) {
+                const st = readNonBlockChunk(cl.fd, cl.payload, &cl.payload_got);
+                if (st == .closed) {
+                    cl.closeConn(now);
+                    continue;
+                }
+                if (st == .pending) continue;
+
+                if (cl.hdr.flags & (~wire.KNOWN_FLAGS | wire.FLAG_INFO) != 0) {
+                    cl.emitter.emitError(error.InvalidFlags);
+                    cl.finishToIdle(now);
+                    continue;
+                }
+                wire.ParsedRequest.parseZeroCopy(cl.hdr, cl.payload, &cl.parsed) catch |err| {
+                    cl.emitter.emitError(err);
+                    cl.finishToIdle(now);
+                    continue;
+                };
+                if (cl.parsed.n_msgs == 0) {
+                    cl.emitter.emitError(error.EmptyPrompt);
+                    cl.finishToIdle(now);
+                    continue;
+                }
+                if (!std.math.isFinite(cl.hdr.temp) or cl.hdr.temp < 0 or
+                    !std.math.isFinite(cl.hdr.repeat_penalty) or cl.hdr.repeat_penalty < 0)
+                {
+                    cl.emitter.emitError(error.InvalidSampling);
+                    cl.finishToIdle(now);
+                    continue;
+                }
+                const max_seq = g_slab.engine.max_seq;
+                cl.tok_ws = Workspace.open(@as(usize, max_seq) * @sizeOf(u32)) catch |err| {
+                    cl.emitter.emitError(err);
+                    cl.finishToIdle(now);
+                    continue;
+                };
+                var tb: []u8 = cl.tok_ws.?.bytes;
+                cl.tokens = Workspace.take(u32, &tb, max_seq);
+                cl.marks = .{};
+                cl.prompt_len = proto.renderChatTokens(&g_slab.tokenizer, &cl.parsed, cl.tokens, &cl.marks) catch |err| {
+                    cl.emitter.emitError(err);
+                    cl.finishToIdle(now);
+                    continue;
+                };
+                // Payload workspace is no longer needed once tokenized!
+                if (cl.req_ws) |w| {
+                    w.close();
+                    cl.req_ws = null;
+                }
+                if (cl.prompt_len == 0) {
+                    cl.emitter.emitError(error.EmptyPrompt);
+                    cl.finishToIdle(now);
+                    continue;
+                }
+                if (cl.hdr.flags & wire.FLAG_COUNT_ONLY != 0) {
+                    const stats: proto.DoneStats = .{
+                        .prompt_tokens = @intCast(cl.prompt_len),
+                        .cached_tokens = 0,
+                        .generated_tokens = 0,
+                        .stop_reason = @backingInt(wire.Stop.counted),
+                        .prefill_ns = 0,
+                        .decode_ns = 0,
+                    };
+                    SocketEmitter.emit(&cl.emitter, .done, std.mem.asBytes(&stats));
+                    cl.finishToIdle(now);
+                    continue;
+                }
+                const remaining: u32 = max_seq - @as(u32, @intCast(cl.prompt_len));
+                cl.max_gen = if (cl.hdr.max_tokens == 0) @min(512, remaining) else cl.hdr.max_tokens;
+                if (cl.max_gen == 0 or cl.max_gen > remaining) {
+                    cl.emitter.emitError(error.ContextOverflow);
+                    cl.finishToIdle(now);
+                    continue;
+                }
+                cl.rep_pen = if (cl.hdr.repeat_penalty == 0) 1.0 else cl.hdr.repeat_penalty;
+                const enable_thinking = (cl.hdr.flags & proto.FLAG_ENABLE_THINKING) != 0;
+                cl.parser = proto.StreamParser.init(enable_thinking and (cl.marks.last_asst_think_pos > 0));
+                cl.parser.native_args = (cl.hdr.flags & wire.FLAG_NATIVE_ARGS) != 0;
+                cl.phase = .queued;
+                last_work_ns = now;
+            }
+        }
+
+        // 3. Admit queued clients to KV slots (staggering system_end prefill so siblings share prefix zero-copy!)
+        var sys_prefill_inflight = false;
+        for (clients) |cl| {
+            if (cl.phase == .prefilling and cl.marks.system_end_pos > 0 and cl.prefill_cur < cl.marks.system_end_pos) {
+                sys_prefill_inflight = true;
+                break;
+            }
+        }
+        if (!sys_prefill_inflight) {
+            for (clients) |*cl| {
+                if (cl.phase != .queued) continue;
+                const slot = g_slab.engine.acquireSlot(cl.tokens[0..cl.prompt_len], cl.fd, now) catch |err| {
+                    if (err == error.NoFreeSlot) break;
+                    cl.emitter.emitError(err);
+                    cl.finishToIdle(now);
+                    continue;
+                };
+                cl.kv_slot = slot;
+                if (cl.hdr.flags & proto.FLAG_RESET_CACHE != 0) g_slab.engine.resetSlot(slot);
+                cl.prefill_started = false;
+                cl.phase = .prefilling;
+                // If this client has a system prompt and hasn't matched a shared checkpoint yet, let it prefill sys_end first!
+                if (cl.marks.system_end_pos > 0) break;
+            }
+        }
+
+        // 4. Step 1 prefill chunk for one prefilling client (interleaved with batched decode!)
+        for (clients) |*cl| {
+            if (cl.phase != .prefilling) continue;
+            last_work_ns = now;
+            if (checkCancelled(&cl.emitter)) |_| {} else |_| {
+                g_slab.engine.resetSlot(cl.kv_slot);
+                cl.closeConn(now);
+                continue;
+            }
+            const res = stepSinglePrefillChunk(cl) catch |err| {
+                g_slab.engine.resetSlot(cl.kv_slot);
+                cl.emitter.emitError(err);
+                cl.finishToIdle(now);
+                continue;
+            };
+            if (res.finished) {
+                if (cl.tok_ws) |w| {
+                    w.close();
+                    cl.tok_ws = null;
+                }
+                cl.prefill_ns = nowNs() - cl.prefill_start_ns;
+                cl.cur_pos = @intCast(cl.prompt_len);
+                const hit_eos = cl.parser.feedToken(&g_slab.tokenizer, res.first_tok, &cl.emitter, SocketEmitter.emit);
+                if (hit_eos or cl.max_gen == 1 or cl.emitter.write_failed) {
+                    g_slab.engine.saveConvCheckpointSlot(cl.kv_slot, cl.cur_pos, 3);
+                    const stop: wire.Stop = if (hit_eos) .eos else .length;
+                    const stats: proto.DoneStats = .{
+                        .prompt_tokens = @intCast(cl.prompt_len),
+                        .cached_tokens = cl.cached_reused,
+                        .generated_tokens = 1,
+                        .stop_reason = @backingInt(cl.parser.finish(stop)),
+                        .prefill_ns = cl.prefill_ns,
+                        .decode_ns = 0,
+                    };
+                    SocketEmitter.emit(&cl.emitter, .done, std.mem.asBytes(&stats));
+                    cl.finishToIdle(nowNs());
+                } else {
+                    cl.cur_tok = res.first_tok;
+                    cl.gen_count = 1;
+                    cl.decode_start_ns = nowNs();
+                    cl.phase = .decoding;
+                }
+            }
+            break; // 1 prefill chunk per tick so decoding clients stream smoothly
+        }
+
+        // 5. Batched decode step across ALL active decoding clients!
+        var n_dec: usize = 0;
+        for (clients, 0..) |*cl, i| {
+            if (cl.phase != .decoding) continue;
+            if (checkCancelled(&cl.emitter)) |_| {} else |_| {
+                g_slab.engine.saveConvCheckpointSlot(cl.kv_slot, cl.cur_pos, 3);
+                cl.closeConn(now);
+                continue;
+            }
+            dec_items[n_dec] = .{
+                .slot_idx = cl.kv_slot,
+                .pos = cl.cur_pos,
+                .token_id = cl.cur_tok,
+                .temp = cl.hdr.temp,
+                .top_k = cl.hdr.top_k,
+                .repeat_penalty = cl.rep_pen,
+            };
+            dec_cidx[n_dec] = i;
+            n_dec += 1;
+        }
+
+        if (n_dec > 0) {
+            last_work_ns = now;
+            g_slab.engine.decodeBatchStep(dec_items[0..n_dec], dec_out[0..n_dec]) catch |err| {
+                for (0..n_dec) |di| {
+                    const cl = &clients[dec_cidx[di]];
+                    g_slab.engine.resetSlot(cl.kv_slot);
+                    cl.emitter.emitError(err);
+                    cl.finishToIdle(nowNs());
+                }
+                continue;
+            };
+            const step_done_ns = nowNs();
+            for (0..n_dec) |di| {
+                const cl = &clients[dec_cidx[di]];
+                const tok = dec_out[di];
+                cl.cur_pos += 1;
+                cl.gen_count += 1;
+                const hit_eos = cl.parser.feedToken(&g_slab.tokenizer, tok, &cl.emitter, SocketEmitter.emit);
+                if (hit_eos or cl.gen_count >= cl.max_gen or cl.emitter.write_failed) {
+                    g_slab.engine.saveConvCheckpointSlot(cl.kv_slot, cl.cur_pos, 3);
+                    const stop: wire.Stop = if (hit_eos) .eos else .length;
+                    const stats: proto.DoneStats = .{
+                        .prompt_tokens = @intCast(cl.prompt_len),
+                        .cached_tokens = cl.cached_reused,
+                        .generated_tokens = cl.gen_count,
+                        .stop_reason = @backingInt(cl.parser.finish(stop)),
+                        .prefill_ns = cl.prefill_ns,
+                        .decode_ns = step_done_ns - cl.decode_start_ns,
+                    };
+                    SocketEmitter.emit(&cl.emitter, .done, std.mem.asBytes(&stats));
+                    cl.finishToIdle(step_done_ns);
+                } else {
+                    cl.cur_tok = tok;
+                }
+            }
+        } else if (!has_active) {
+            // Reclaim idle slot & KV slab memory back to OS when quiet
+            g_slab.engine.evictIdleSlots(now, 60 * std.time.ns_per_s);
+            if (now -| last_work_ns >= 30 * std.time.ns_per_s) {
+                g_slab.engine.releaseBdecWork();
+            }
+        }
+    }
+}
+
+fn runBatchBenchmarkSuite() !void {
+    if (comptime !arch.SUPPORTS_BATCHING) unreachable;
+    printOverheadAudit();
+
+    // 1. Greedy Parity: B=4 batched vs B=1 sequential on 4 distinct prompts
+    printStdout("=== 1. Batched Greedy Parity (B=4 Concurrent vs B=1 Sequential, 32 tok each) ===\n", .{});
+    const prompts = [4][]const u8{
+        "What is 19 * 23? Answer briefly.",
+        "List 3 planets in the solar system.",
+        "Write a one-sentence definition of gravity.",
+        "What is the capital of Japan?",
+    };
+    const gen_len: usize = 32;
+    var seq_toks: [4][gen_len]u32 = undefined;
+    var prompt_toks: [4][256]u32 = undefined;
+    var prompt_lens: [4]usize = undefined;
+
+    for (prompts, 0..) |text, pi| {
+        var msgs: [1]wire.MessageView = .{.{ .role = .user, .content = text, .thinking = "", .tc_start = 0, .n_tool_calls = 0 }};
+        var req = wire.ParsedRequest{
+            .hdr = .{ .magic = proto.MAGIC, .payload_bytes = 0, .max_tokens = gen_len, .temp = 0.0, .repeat_penalty = 1.0, .top_k = 1, .flags = proto.FLAG_RESET_CACHE, .n_msgs = 1 },
+            .msgs = &msgs,
+            .n_msgs = 1,
+        };
+        var marks: proto.TemplateMarks = .{};
+        prompt_lens[pi] = try proto.renderChatTokens(&g_slab.tokenizer, &req, &prompt_toks[pi], &marks);
+
+        g_slab.engine.setActiveSlot(0);
+        g_slab.engine.resetSlot(0);
+        var slices = [_][]const u32{prompt_toks[pi][0..prompt_lens[pi]]};
+        var bases = [_]u32{0};
+        var tok = g_slab.engine.prefillMultiSampleSlot(0, &bases, &slices, 0.0, 1, 1.0);
+        seq_toks[pi][0] = tok;
+        for (1..gen_len) |step| {
+            tok = g_slab.engine.decodeStep(@intCast(prompt_lens[pi] + step - 1), tok, 0.0, 1, 1.0);
+            seq_toks[pi][step] = tok;
+        }
+    }
+
+    // Now run all 4 concurrently in B=4 batched decode!
+    var b_slots: [4]usize = undefined;
+    var b_toks: [4][gen_len]u32 = undefined;
+    var items: [4]metal4.DecodeItem = undefined;
+    var out_toks: [4]u32 = undefined;
+    for (0..4) |pi| {
+        const s = try g_slab.engine.acquireSlot(prompt_toks[pi][0..prompt_lens[pi]], @intCast(pi + 1), @intCast(pi + 1));
+        b_slots[pi] = s;
+        g_slab.engine.setActiveSlot(s);
+        g_slab.engine.resetSlot(s);
+        var slices = [_][]const u32{prompt_toks[pi][0..prompt_lens[pi]]};
+        var bases = [_]u32{0};
+        const tok0 = g_slab.engine.prefillMultiSampleSlot(0, &bases, &slices, 0.0, 1, 1.0);
+        b_toks[pi][0] = tok0;
+        items[pi] = .{ .slot_idx = s, .pos = @intCast(prompt_lens[pi]), .token_id = tok0, .temp = 0.0, .top_k = 1, .repeat_penalty = 1.0 };
+    }
+    for (1..gen_len) |step| {
+        try g_slab.engine.decodeBatchStep(&items, &out_toks);
+        for (0..4) |pi| {
+            b_toks[pi][step] = out_toks[pi];
+            items[pi].pos += 1;
+            items[pi].token_id = out_toks[pi];
+        }
+    }
+    var total_match: usize = 0;
+    for (0..4) |pi| {
+        var matched: usize = 0;
+        for (0..gen_len) |step| {
+            if (seq_toks[pi][step] == b_toks[pi][step]) matched += 1;
+        }
+        total_match += matched;
+        printStdout("  Slot {d} greedy parity: {d}/{d} exact tokens match\n", .{ pi, matched, gen_len });
+    }
+    printStdout("  Total B=4 vs B=1 exact greedy parity: {d}/{d}\n\n", .{ total_match, 4 * gen_len });
+
+    // 2. Exact Top-64 Sampling Audit on ALL 4 slots in B=4 batched decode!
+    printStdout("=== 2. Batched Exact Top-64 Sampling Audit (B=4, temp=1.0, top_k=64) ===\n", .{});
+    for (0..4) |pi| {
+        items[pi].temp = 1.0;
+        items[pi].top_k = 64;
+    }
+    const ev_audit = try g_slab.engine.submitDecodeBatchChunk(0, &items);
+    g_slab.engine.finishDecodeBatchChunk(0, ev_audit, 4, &out_toks);
+    for (0..4) |pi| {
+        const audit = g_slab.engine.auditBatchedTopK(0, pi);
+        printStdout("  Slot {d}: GPU vs CPU Exact Match: {d}/64 | Sampled in Top-64: {} | Max Logit Diff: {d:.5}\n", .{
+            pi, audit.matched, audit.sampled_in_topk, audit.max_logit_diff,
+        });
+        if (audit.matched != 64 or !audit.sampled_in_topk or audit.max_logit_diff > 0.002) return error.BatchedSamplingAuditFailed;
+    }
+    for (b_slots) |s| {
+        g_slab.engine.resetSlot(s);
+        g_slab.engine.releaseSlot(s, 10);
+    }
+    printStdout("\n", .{});
+
+    // 3. Cross-Slot Shared System Prompt Prefix Reuse Test (4 subagents sharing system prompt)
+    printStdout("=== 3. Cross-Slot Shared System Prompt Reuse (4 Concurrent Subagents) ===\n", .{});
+    const sys_prompt = "You are a distributed systems diagnostic subagent. Follow strict verification rules. " ++
+        "Always check telemetry, memory footprint, tail latency, cache hit ratios, and kernel occupancy before reporting. " ++
+        "Be concise, precise, and structured in your engineering output. " ++
+        "Do not fabricate measurements or skip verification steps under any circumstances. " ++
+        "Report exact byte counts, token rates, and bottleneck classifications whenever available.";
+    var share_slots: [4]usize = undefined;
+    var share_toks: [2048]u32 = undefined;
+    for (0..4) |pi| {
+        var msgs: [2]wire.MessageView = .{
+            .{ .role = .system, .content = sys_prompt, .thinking = "", .tc_start = 0, .n_tool_calls = 0 },
+            .{ .role = .user, .content = prompts[pi], .thinking = "", .tc_start = 0, .n_tool_calls = 0 },
+        };
+        var req = wire.ParsedRequest{
+            .hdr = .{ .magic = proto.MAGIC, .payload_bytes = 0, .max_tokens = 16, .temp = 0.0, .repeat_penalty = 1.0, .top_k = 1, .flags = 0, .n_msgs = 2 },
+            .msgs = &msgs,
+            .n_msgs = 2,
+        };
+        var marks: proto.TemplateMarks = .{};
+        const plen = try proto.renderChatTokens(&g_slab.tokenizer, &req, &share_toks, &marks);
+        const s = try g_slab.engine.acquireSlot(share_toks[0..plen], @intCast(20 + pi), @intCast(20 + pi));
+        share_slots[pi] = s;
+        g_slab.engine.setActiveSlot(s);
+        const reused = g_slab.engine.preparePrefixReuseSlot(s, share_toks[0..plen]);
+        // Prefill up to sys_end then remainder
+        var cur: usize = reused;
+        while (cur < plen) {
+            var next_stop: usize = @min(cur + metal4.PREFILL_MAX_B, plen);
+            if (marks.system_end_pos > cur and marks.system_end_pos < next_stop) next_stop = marks.system_end_pos;
+            var sls = [_][]const u32{share_toks[cur..next_stop]};
+            var bs = [_]u32{@intCast(cur)};
+            if (next_stop == plen) {
+                _ = g_slab.engine.prefillMultiSampleSlot(0, &bs, &sls, 0.0, 1, 1.0);
+            } else {
+                const ev = g_slab.engine.prefillMultiAsync(0, &bs, &sls);
+                g_slab.engine.waitEvent(ev);
+            }
+            cur = next_stop;
+            if (cur == marks.system_end_pos) g_slab.engine.saveConvCheckpointSlot(s, @intCast(cur), 1);
+        }
+        printStdout("  Subagent {d} (slot {d}): prompt={d} tok, reused={d} tok (sys_end={d})\n", .{ pi, s, plen, reused, marks.system_end_pos });
+        if (pi > 0 and reused != marks.system_end_pos) return error.CrossSlotPrefixReuseFailed;
+    }
+    for (share_slots) |s| {
+        g_slab.engine.resetSlot(s);
+        g_slab.engine.releaseSlot(s, 30);
+    }
+    g_slab.engine.evictIdleSlots(1000, 10);
+    printStdout("\n", .{});
+
+    // 4. Batched Throughput & Memory Scaling Sweep (B = 1, 2, 4, 5, 8, 16, 32)
+    printStdout("=== 4. Batched Decode Scaling Sweep (pp128 + 64 decode steps per slot) ===\n", .{});
+    printStdout("  B   | Profile         | Time (ms) | Agg tok/s | Per-Agent | Speedup | Live RAM (KV+Slots)\n", .{});
+    printStdout("  ----+-----------------+-----------+-----------+-----------+---------+--------------------\n", .{});
+
+    var pbuf: [4096]u8 = undefined;
+    const chunk = "The quick brown fox jumps over the lazy dog near the quiet river bank. ";
+    var pbytes: usize = 0;
+    while (pbytes + chunk.len < 600) {
+        @memcpy(pbuf[pbytes .. pbytes + chunk.len], chunk);
+        pbytes += chunk.len;
+    }
+    var raw_msgs: [1]wire.MessageView = .{.{ .role = .raw, .content = pbuf[0..pbytes], .thinking = "", .tc_start = 0, .n_tool_calls = 0 }};
+    var raw_req = wire.ParsedRequest{
+        .hdr = .{ .magic = proto.MAGIC, .payload_bytes = 0, .max_tokens = 64, .temp = 0.0, .repeat_penalty = 1.0, .top_k = 1, .flags = 0, .n_msgs = 1 },
+        .msgs = &raw_msgs,
+        .n_msgs = 1,
+    };
+    var raw_marks: proto.TemplateMarks = .{};
+    var base_prompt: [512]u32 = undefined;
+    const base_plen = try proto.renderChatTokens(&g_slab.tokenizer, &raw_req, &base_prompt, &raw_marks);
+
+    const batch_sizes = [_]usize{ 1, 2, 3, 4, 5, 6, 8, 16, 32 };
+    var b1_agg_x10: u64 = 0;
+    var sweep_items: [32]metal4.DecodeItem = undefined;
+    var sweep_out: [32]u32 = undefined;
+    var sweep_slots: [32]usize = undefined;
+
+    for (batch_sizes) |B| {
+        for (0..B) |i| {
+            const s = try g_slab.engine.acquireSlot(base_prompt[0..base_plen], @intCast(100 + i), @intCast(100 + i));
+            sweep_slots[i] = s;
+            g_slab.engine.setActiveSlot(s);
+            g_slab.engine.resetSlot(s);
+            var cur: usize = 0;
+            var tok0: u32 = 0;
+            while (cur < base_plen) {
+                const next = @min(cur + metal4.PREFILL_MAX_B, base_plen);
+                var sls = [_][]const u32{base_prompt[cur..next]};
+                var bs = [_]u32{@intCast(cur)};
+                if (next == base_plen) {
+                    tok0 = g_slab.engine.prefillMultiSampleSlot(0, &bs, &sls, 0.0, 1, 1.0);
+                } else {
+                    const ev = g_slab.engine.prefillMultiAsync(0, &bs, &sls);
+                    g_slab.engine.waitEvent(ev);
+                }
+                cur = next;
+            }
+            sweep_items[i] = .{ .slot_idx = s, .pos = @intCast(base_plen), .token_id = tok0, .temp = 0.0, .top_k = 1, .repeat_penalty = 1.0 };
+        }
+
+        // Warmup 2 steps
+        for (0..2) |_| {
+            try g_slab.engine.decodeBatchStep(sweep_items[0..B], sweep_out[0..B]);
+            for (0..B) |i| {
+                sweep_items[i].pos += 1;
+                sweep_items[i].token_id = sweep_out[i];
+            }
+        }
+
+        const n_steps: usize = 64;
+        const t0 = nowNs();
+        for (0..n_steps) |_| {
+            try g_slab.engine.decodeBatchStep(sweep_items[0..B], sweep_out[0..B]);
+            for (0..B) |i| {
+                sweep_items[i].pos += 1;
+                sweep_items[i].token_id = sweep_out[i];
+            }
+        }
+        const dt_ns = nowNs() - t0;
+        g_slab.engine.refreshMemoryStats();
+        const ms_x10 = dt_ns / 100_000;
+        const agg_x10 = (@as(u64, B * n_steps) * 10_000_000_000) / dt_ns;
+        const per_x10 = (@as(u64, n_steps) * 10_000_000_000) / dt_ns;
+        if (B == 1) b1_agg_x10 = agg_x10;
+        const spd_x100 = if (b1_agg_x10 > 0) (agg_x10 * 100) / b1_agg_x10 else 100;
+        const kv_mib = g_slab.engine.kv_bytes / (1024 * 1024);
+        const st_mib_x10 = (g_slab.engine.conv_total_bytes * 10) / (1024 * 1024);
+        const prof = if (B == 1) "GEMV B=1       " else if (B == 2) "MV4-GEMV B=2   " else if (B <= metal4.Metal4Engine.MV_MAX_B) "MV4-GEMV B=3..4" else if (B <= 8) "MMA NT=1 B=5..8" else "MMA NT=2..4    ";
+
+        printStdout("  {d: >3} | {s} | {d: >7}.{d} | {d: >7}.{d} | {d: >7}.{d} | {d: >3}.{d:0>2}x | {d} MiB KV + {d}.{d} MiB slots\n", .{
+            B, prof,
+            ms_x10 / 10, ms_x10 % 10,
+            agg_x10 / 10, agg_x10 % 10,
+            per_x10 / 10, per_x10 % 10,
+            spd_x100 / 100, spd_x100 % 100,
+            kv_mib, st_mib_x10 / 10, st_mib_x10 % 10,
+        });
+
+        for (0..B) |i| {
+            g_slab.engine.resetSlot(sweep_slots[i]);
+            g_slab.engine.releaseSlot(sweep_slots[i], 200);
+        }
+        g_slab.engine.evictIdleSlots(1000, 10);
+    }
+
+    // 5. Long-Context Batched Decode (pos >= 512, Split-K GQA path)
+    printStdout("\n=== 5. Long-Context Batched Decode (B=4, pp512 -> Split-K GQA path, 64 steps) ===\n", .{});
+    var lpbytes: usize = 0;
+    while (lpbytes + chunk.len < 2400) {
+        @memcpy(pbuf[lpbytes .. lpbytes + chunk.len], chunk);
+        lpbytes += chunk.len;
+    }
+    raw_msgs[0].content = pbuf[0..lpbytes];
+    var long_prompt: [1024]u32 = undefined;
+    const long_plen = try proto.renderChatTokens(&g_slab.tokenizer, &raw_req, &long_prompt, &raw_marks);
+    for (0..4) |i| {
+        const s = try g_slab.engine.acquireSlot(long_prompt[0..long_plen], @intCast(300 + i), @intCast(300 + i));
+        sweep_slots[i] = s;
+        g_slab.engine.setActiveSlot(s);
+        g_slab.engine.resetSlot(s);
+        var cur: usize = 0;
+        var tok0: u32 = 0;
+        while (cur < long_plen) {
+            const next = @min(cur + metal4.PREFILL_MAX_B, long_plen);
+            var sls = [_][]const u32{long_prompt[cur..next]};
+            var bs = [_]u32{@intCast(cur)};
+            if (next == long_plen) {
+                tok0 = g_slab.engine.prefillMultiSampleSlot(0, &bs, &sls, 0.0, 1, 1.0);
+            } else {
+                const ev = g_slab.engine.prefillMultiAsync(0, &bs, &sls);
+                g_slab.engine.waitEvent(ev);
+            }
+            cur = next;
+        }
+        sweep_items[i] = .{ .slot_idx = s, .pos = @intCast(long_plen), .token_id = tok0, .temp = 0.0, .top_k = 1, .repeat_penalty = 1.0 };
+    }
+    const lt0 = nowNs();
+    for (0..64) |_| {
+        try g_slab.engine.decodeBatchStep(sweep_items[0..4], sweep_out[0..4]);
+        for (0..4) |i| {
+            sweep_items[i].pos += 1;
+            sweep_items[i].token_id = sweep_out[i];
+        }
+    }
+    const ldt = nowNs() - lt0;
+    const lagg_x10 = (@as(u64, 4 * 64) * 10_000_000_000) / ldt;
+    const lper_x10 = (@as(u64, 64) * 10_000_000_000) / ldt;
+    printStdout("  B=4 @ {d} ctx (Split-K GQA): {d}.{d} agg tok/s ({d}.{d} tok/s per agent)\n", .{
+        long_plen, lagg_x10 / 10, lagg_x10 % 10, lper_x10 / 10, lper_x10 % 10,
+    });
+    for (0..4) |i| {
+        g_slab.engine.resetSlot(sweep_slots[i]);
+        g_slab.engine.releaseSlot(sweep_slots[i], 400);
+    }
+    g_slab.engine.evictIdleSlots(1000, 10);
+    g_slab.engine.releaseBdecWork();
 }
