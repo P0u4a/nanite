@@ -5,12 +5,12 @@ const gguf = arch.gguf;
 const tok_mod = arch.tokenizer;
 const metal4 = arch.metal4;
 const proto = arch.protocol;
+const wire = @import("wire");
+const Workspace = @import("workspace.zig").Workspace;
 
 pub const std_options: std.Options = .{
     .enable_segfault_handler = false,
 };
-
-const DEFAULT_MODEL_PATH = arch.DEFAULT_MODEL_PATH;
 
 inline fn assert(ok: bool) void {
     if (!ok) {
@@ -26,25 +26,36 @@ const GlobalSlab = struct {
     tokenizer: tok_mod.Tokenizer,
     engine: metal4.Metal4Engine,
     parsed_req: proto.ParsedRequest,
-    prompt_tokens: [3072]u32,
-    recv_buf: [14336]u8,
 };
 
 var g_slab: GlobalSlab = undefined;
+const permanent_bytes = @sizeOf(GlobalSlab) + metal4.SCRATCH_BYTES;
+comptime {
+    if (permanent_bytes >= 1_000_000) @compileError("Nanite permanent engine overhead must be < 1 MB");
+}
+
+fn maxPayload(max_seq: u32) usize {
+    return @as(usize, max_seq) * 16 + 65536;
+}
 
 const CliConfig = struct {
     mode: enum { serve, bench, client, parity } = .serve,
-    model_path: [*:0]const u8 = DEFAULT_MODEL_PATH,
+    model_path: ?[*:0]const u8 = null,
     port: u16 = 8080,
     max_seq: u32 = 8192,
     client_prompt: []const u8 = "What is 2 + 2?",
 };
 
 pub fn main(init: std.process.Init.Minimal) !void {
-    const cfg = parseCliArgs(init.args.vector);
+    const cfg = try parseCliArgs(init.args.vector);
     if (cfg.mode == .client) {
         try runBinaryClient(cfg.port, cfg.client_prompt);
         return;
+    }
+
+    if (cfg.max_seq == 0 or cfg.max_seq > arch.MODEL_MAX_SEQ) {
+        std.debug.print("--max-seq must be between 1 and {d} for " ++ arch.MODEL_LABEL ++ "\n", .{arch.MODEL_MAX_SEQ});
+        return error.InvalidContextSize;
     }
 
     const t0 = nowNs();
@@ -60,14 +71,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
     printBootSummary(model.file_size, cfg.max_seq, t0, t1, t2, t3);
 
     switch (cfg.mode) {
-        .bench => try runBenchmarkSuite(),
-        .parity => try runParityAndSpeedBench(),
+        .bench => try runDiagnostics(false),
+        .parity => try runDiagnostics(true),
         .serve => try runServer(cfg.port),
         .client => unreachable,
     }
 }
 
-fn parseCliArgs(argv: []const [*:0]const u8) CliConfig {
+fn parseCliArgs(argv: []const [*:0]const u8) !CliConfig {
     var cfg: CliConfig = .{};
     var i: usize = 1;
     while (i < argv.len) : (i += 1) {
@@ -76,28 +87,27 @@ fn parseCliArgs(argv: []const [*:0]const u8) CliConfig {
             cfg.mode = .serve;
         } else if (std.mem.eql(u8, arg, "bench")) {
             cfg.mode = .bench;
-        } else if (std.mem.eql(u8, arg, "parity")) {
+        } else if (std.mem.eql(u8, arg, "check") or std.mem.eql(u8, arg, "parity")) {
             cfg.mode = .parity;
         } else if (std.mem.eql(u8, arg, "client")) {
             cfg.mode = .client;
         } else if (std.mem.eql(u8, arg, "--model") or std.mem.eql(u8, arg, "-m")) {
-            if (i + 1 < argv.len) {
-                i += 1;
-                cfg.model_path = argv[i];
-            }
+            if (i + 1 >= argv.len) return error.MissingModelPath;
+            i += 1;
+            cfg.model_path = argv[i];
         } else if (std.mem.eql(u8, arg, "--port") or std.mem.eql(u8, arg, "-p")) {
             if (i + 1 < argv.len) {
                 i += 1;
-                cfg.port = std.fmt.parseUnsigned(u16, std.mem.span(argv[i]), 10) catch 8080;
+                cfg.port = try std.fmt.parseUnsigned(u16, std.mem.span(argv[i]), 10);
             }
         } else if (std.mem.eql(u8, arg, "--max-seq") or std.mem.eql(u8, arg, "-c")) {
             if (i + 1 < argv.len) {
                 i += 1;
-                cfg.max_seq = std.fmt.parseUnsigned(u32, std.mem.span(argv[i]), 10) catch 8192;
+                cfg.max_seq = try std.fmt.parseUnsigned(u32, std.mem.span(argv[i]), 10);
             }
-        } else if (arg.len > 0 and arg[0] != '-') {
+        } else if (arg.len > 0 and arg[0] != '-' and cfg.mode == .client) {
             cfg.client_prompt = arg;
-        }
+        } else return error.UnknownArgument;
     }
     return cfg;
 }
@@ -118,7 +128,7 @@ fn printBootSummary(
     const kv_mib_x10: u64 = (@as(u64, g_slab.engine.kv_bytes) * 10) / (1024 * 1024);
     const conv_mib_x100: u64 = (@as(u64, g_slab.engine.conv_total_bytes) * 100) / (1024 * 1024);
     const ovh_kib_x10: u64 =
-        ((@as(u64, @sizeOf(GlobalSlab)) + metal4.SCRATCH_BYTES) * 10) / 1024;
+        (@as(u64, permanent_bytes) * 10) / 1024;
 
     printStdout(
         "[nanite] Loaded " ++ arch.MODEL_LABEL ++
@@ -189,33 +199,48 @@ fn executeRequest(
     req: *const proto.ParsedRequest,
     emit_ctx: *anyopaque,
     emit_fn: proto.EmitFn,
+    socket: ?*SocketEmitter,
+    request_scratch: ?*?Workspace,
 ) !proto.DoneStats {
-    if ((req.hdr.flags & proto.FLAG_RESET_CACHE) != 0) g_slab.engine.resetCache();
-
+    if (req.n_msgs == 0) return error.EmptyPrompt;
+    const hdr = req.hdr;
+    if (!std.math.isFinite(hdr.temp) or hdr.temp < 0 or
+        !std.math.isFinite(hdr.repeat_penalty) or hdr.repeat_penalty < 0) return error.InvalidSampling;
+    const max_seq = g_slab.engine.max_seq;
+    const workspace = try Workspace.open(@as(usize, max_seq) * @sizeOf(u32));
+    var mapped = true;
+    defer if (mapped) workspace.close();
+    var bytes: []u8 = workspace.bytes;
+    const tokens = Workspace.take(u32, &bytes, max_seq);
     var marks: proto.TemplateMarks = .{};
-    const prompt_len = try proto.renderChatTokens(
-        &g_slab.tokenizer,
-        req,
-        &g_slab.prompt_tokens,
-        &marks,
-    );
+    const prompt_len = try proto.renderChatTokens(&g_slab.tokenizer, req, tokens, &marks);
+    if (request_scratch) |ws| {
+        ws.*.?.close();
+        ws.* = null;
+    }
     if (prompt_len == 0) return error.EmptyPrompt;
-    assert(prompt_len <= g_slab.prompt_tokens.len);
+    try checkCancelled(socket);
+    if (hdr.flags & wire.FLAG_COUNT_ONLY != 0) return .{
+        .prompt_tokens = @intCast(prompt_len),
+        .cached_tokens = 0,
+        .generated_tokens = 0,
+        .stop_reason = @backingInt(wire.Stop.counted),
+        .prefill_ns = 0,
+        .decode_ns = 0,
+    };
 
-    const max_gen: u32 = if (req.hdr.max_tokens == 0) 512 else req.hdr.max_tokens;
-    if (prompt_len + max_gen >= g_slab.engine.max_seq) return error.ContextOverflow;
-
-    const rep_pen: f32 = if (req.hdr.repeat_penalty <= 0.0) 1.0 else req.hdr.repeat_penalty;
-    const enable_thinking = (req.hdr.flags & proto.FLAG_ENABLE_THINKING) != 0;
+    const remaining: u32 = max_seq - @as(u32, @intCast(prompt_len));
+    const max_gen: u32 = if (hdr.max_tokens == 0) @min(512, remaining) else hdr.max_tokens;
+    if (max_gen == 0 or max_gen > remaining) return error.ContextOverflow;
+    if (hdr.flags & proto.FLAG_RESET_CACHE != 0) g_slab.engine.resetCache();
+    const rep_pen: f32 = if (hdr.repeat_penalty == 0) 1.0 else hdr.repeat_penalty;
+    const enable_thinking = hdr.flags & proto.FLAG_ENABLE_THINKING != 0;
     var parser = proto.StreamParser.init(enable_thinking and (marks.last_asst_think_pos > 0));
+    parser.native_args = hdr.flags & wire.FLAG_NATIVE_ARGS != 0;
 
-    const pre = executePrefill(
-        g_slab.prompt_tokens[0..prompt_len],
-        marks,
-        req.hdr.temp,
-        req.hdr.top_k,
-        rep_pen,
-    );
+    const pre = try executePrefill(tokens[0..prompt_len], marks, hdr.temp, hdr.top_k, rep_pen, socket);
+    workspace.close(); // no prompt token workspace during decode
+    mapped = false;
 
     const cur_pos: u32 = @intCast(prompt_len);
     if (parser.feedToken(&g_slab.tokenizer, pre.first_tok, emit_ctx, emit_fn)) {
@@ -224,35 +249,31 @@ fn executeRequest(
             .prompt_tokens = @intCast(prompt_len),
             .cached_tokens = pre.cached_reused,
             .generated_tokens = 1,
-            .stop_reason = if (parser.saw_tool_call) 2 else 0,
+            .stop_reason = @backingInt(parser.finish(.eos)),
             .prefill_ns = pre.prefill_ns,
             .decode_ns = 0,
         };
     }
 
-    const dec = runDecodeLoop(
+    const dec = try runDecodeLoop(
         cur_pos,
         pre.first_tok,
         max_gen,
-        req.hdr.temp,
-        req.hdr.top_k,
+        hdr.temp,
+        hdr.top_k,
         rep_pen,
         &parser,
         emit_ctx,
         emit_fn,
+        socket,
     );
-    const post_first: u64 = if (dec.gen_count > 1) @as(u64, dec.gen_count - 1) else 0;
-    const scaled_decode_ns: u64 = if (post_first > 0)
-        (dec.decode_ns * @as(u64, dec.gen_count)) / post_first
-    else
-        pre.prefill_ns;
     return .{
         .prompt_tokens = @intCast(prompt_len),
         .cached_tokens = pre.cached_reused,
         .generated_tokens = dec.gen_count,
         .stop_reason = dec.stop_reason,
         .prefill_ns = pre.prefill_ns,
-        .decode_ns = scaled_decode_ns,
+        .decode_ns = dec.decode_ns,
     };
 }
 
@@ -262,7 +283,8 @@ fn executePrefill(
     temp: f32,
     top_k: u32,
     rep_pen: f32,
-) PrefillResult {
+    socket: ?*SocketEmitter,
+) !PrefillResult {
     assert(prompt.len > 0);
     const t_start = nowNs();
     const start_idx: usize = @intCast(g_slab.engine.preparePrefixReuse(prompt));
@@ -278,8 +300,14 @@ fn executePrefill(
     var first_tok: u32 = 0;
     var pre_slot: usize = 0;
     var slot_ev: [2]u64 = .{ 0, 0 };
+    errdefer {
+        g_slab.engine.waitEvent(@max(slot_ev[0], slot_ev[1]));
+        if (eph_active) g_slab.engine.releaseEphemeralScratch();
+        g_slab.engine.resetCache();
+    }
 
     while (cur_idx < prompt.len) {
+        try checkCancelled(socket);
         if (prompt.len - cur_idx == 1) {
             g_slab.engine.waitEvent(@max(slot_ev[0], slot_ev[1]));
             slot_ev = .{ 0, 0 };
@@ -328,7 +356,9 @@ fn executePrefill(
     if (eph_active) {
         g_slab.engine.waitEvent(@max(slot_ev[0], slot_ev[1]));
         g_slab.engine.releaseEphemeralScratch();
+        eph_active = false;
     }
+    try checkCancelled(socket);
     return .{
         .first_tok = first_tok,
         .cached_reused = @intCast(start_idx),
@@ -455,11 +485,14 @@ fn runDecodeLoop(
     parser: *proto.StreamParser,
     emit_ctx: *anyopaque,
     emit_fn: proto.EmitFn,
-) DecodeResult {
+    socket: ?*SocketEmitter,
+) !DecodeResult {
     var cur_pos: u32 = start_pos;
     var cur_tok: u32 = first_tok;
     var gen_count: u32 = 1;
-    var stop_reason: u32 = 1;
+    var stop_reason: wire.Stop = .length;
+    errdefer g_slab.engine.resetCache();
+    try checkCancelled(socket);
 
     const t_start = nowNs();
     if (gen_count < max_gen) {
@@ -484,6 +517,7 @@ fn runDecodeLoop(
             cur_pos += 1;
             gen_count += 1;
 
+            try checkCancelled(socket);
             if (!arch.isEosToken(next_tok) and has_more) {
                 ev = g_slab.engine.submitPreEncodedDecode(
                     next_slot,
@@ -498,7 +532,7 @@ fn runDecodeLoop(
                 cur_tok = next_tok;
             } else {
                 if (parser.feedToken(&g_slab.tokenizer, next_tok, emit_ctx, emit_fn)) {
-                    stop_reason = if (parser.saw_tool_call) 2 else 0;
+                    stop_reason = .eos;
                 }
                 break;
             }
@@ -506,16 +540,14 @@ fn runDecodeLoop(
     }
     const decode_ns = nowNs() - t_start;
     g_slab.engine.saveConvCheckpoint(cur_pos, 3);
-    return .{ .gen_count = gen_count, .stop_reason = stop_reason, .decode_ns = decode_ns };
+    return .{ .gen_count = gen_count, .stop_reason = @backingInt(parser.finish(stop_reason)), .decode_ns = decode_ns };
 }
 
 // ============================================================================
-// TCP Socket Server (Custom binary wire format + Plain HTTP POST)
+// NNT1 TCP server. One inference worker, bounded idle connections.
 // ============================================================================
 const SocketEmitter = struct {
     fd: c.fd_t,
-    http_mode: bool,
-    in_think: bool = false,
     write_failed: bool = false,
 
     fn send(self: *SocketEmitter, data: []const u8) void {
@@ -526,14 +558,7 @@ const SocketEmitter = struct {
     fn emit(ctx: *anyopaque, kind: proto.FrameKind, payload: []const u8) void {
         const self: *SocketEmitter = @ptrCast(@alignCast(ctx));
         if (self.write_failed) return;
-        if (!self.http_mode) {
-            self.emitBinary(kind, payload);
-        } else {
-            self.emitHttp(kind, payload);
-        }
-    }
-
-    fn emitBinary(self: *SocketEmitter, kind: proto.FrameKind, payload: []const u8) void {
+        assert(payload.len <= std.math.maxInt(u16));
         if (payload.len <= 508) {
             var pkt: [512]u8 = undefined;
             pkt[0] = @backingInt(kind);
@@ -554,74 +579,26 @@ const SocketEmitter = struct {
         }
     }
 
-    fn emitHttp(self: *SocketEmitter, kind: proto.FrameKind, payload: []const u8) void {
-        switch (kind) {
-            .think_delta => {
-                if (!self.in_think) {
-                    self.send("<think>");
-                    self.in_think = true;
-                }
-                self.send(payload);
-            },
-            .text_delta => {
-                if (self.in_think) {
-                    self.send("</think>\n");
-                    self.in_think = false;
-                }
-                self.send(payload);
-            },
-            .tool_call_start => {
-                if (self.in_think) {
-                    self.send("</think>\n");
-                    self.in_think = false;
-                }
-                self.send("\n[TOOL_CALL ");
-                self.send(payload);
-                self.send("(");
-            },
-            .tool_param_start => {
-                self.send(payload);
-                self.send("=");
-            },
-            .tool_param_delta => self.send(payload),
-            .tool_param_end => self.send(" "),
-            .tool_call_end => self.send(")]\n"),
-            .done => self.emitHttpDone(payload),
-            .err => {
-                self.send("\n[ERROR] ");
-                self.send(payload);
-                self.send("\n");
-            },
-        }
-    }
-
-    fn emitHttpDone(self: *SocketEmitter, payload: []const u8) void {
-        if (self.in_think) {
-            self.send("</think>\n");
-            self.in_think = false;
-        }
-        if (payload.len != @sizeOf(proto.DoneStats)) return;
-        var st: proto.DoneStats = undefined;
-        @memcpy(std.mem.asBytes(&st), payload);
-        const tps_x10: u64 = if (st.decode_ns > 0)
-            (@as(u64, st.generated_tokens) * 10_000_000_000) / st.decode_ns
-        else
-            0;
-        var tail: [192]u8 = undefined;
-        const msg = std.fmt.bufPrint(
-            &tail,
-            "\n--- [prompt={d} (cached={d}) gen={d} decode={d}.{d} tok/s] ---\n",
-            .{
-                st.prompt_tokens,
-                st.cached_tokens,
-                st.generated_tokens,
-                tps_x10 / 10,
-                tps_x10 % 10,
-            },
-        ) catch return;
-        self.send(msg);
+    fn emitError(self: *SocketEmitter, err: anyerror) void {
+        emit(self, .err, @errorName(err));
     }
 };
+
+fn checkCancelled(socket: ?*SocketEmitter) !void {
+    const em = socket orelse return;
+    var byte: [1]u8 = undefined;
+    if (em.write_failed or c.recv(em.fd, &byte, 1, c.MSG.PEEK | c.MSG.DONTWAIT) == 0) return error.Cancelled;
+}
+
+const loopback = std.mem.nativeToBig(u32, 0x7F000001);
+const max_clients = 16;
+const read_timeout_ns = 5 * std.time.ns_per_s;
+const idle_timeout_ns = 300 * std.time.ns_per_s;
+const max_requests = 10_000;
+comptime {
+    if (permanent_bytes + max_clients * (@sizeOf(c.pollfd) + @sizeOf(u64) + @sizeOf(u32)) >= 1_000_000)
+        @compileError("Nanite permanent server overhead must be < 1 MB");
+}
 
 fn runServer(port: u16) !void {
     const listen_fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
@@ -635,140 +612,122 @@ fn runServer(port: u16) !void {
         .len = @sizeOf(c.sockaddr.in),
         .family = c.AF.INET,
         .port = std.mem.nativeToBig(u16, port),
-        .addr = 0,
+        .addr = loopback,
         .zero = @splat(0),
     };
     if (c.bind(listen_fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) < 0) return error.BindFailed;
-    if (c.listen(listen_fd, 16) < 0) return error.ListenFailed;
+    if (c.listen(listen_fd, max_clients) < 0) return error.ListenFailed;
+    printStdout("[nanite] Listening on 127.0.0.1:{d} (NNT1)\n", .{port});
 
-    printStdout(
-        "[nanite] Listening on 0.0.0.0:{d} (NNT1 binary wire + HTTP POST)\n",
-        .{port},
-    );
-
-    // Server event loop: intentionally non-terminating until process signal.
+    var fds: [1 + max_clients]c.pollfd = @splat(.{ .fd = -1, .events = c.POLL.IN, .revents = 0 });
+    fds[0].fd = listen_fd;
+    var last_active: [max_clients]u64 = @splat(0);
+    var requests: [max_clients]u32 = @splat(0);
+    const write_timeout: c.timeval = .{ .sec = 2, .usec = 0 };
     while (true) {
-        const client_fd = c.accept(listen_fd, null, null);
-        if (client_fd < 0) continue;
-
-        _ = c.setsockopt(client_fd, c.IPPROTO.TCP, 1, &one, @sizeOf(c_int));
-        _ = c.setsockopt(client_fd, c.SOL.SOCKET, 0x1022, &one, @sizeOf(c_int));
-        handleConnection(client_fd);
-        _ = c.close(client_fd);
-    }
-}
-
-fn handleConnection(fd: c.fd_t) void {
-    const max_reqs_per_conn: usize = 10_000;
-    for (0..max_reqs_per_conn) |_| {
-        var magic4: [4]u8 = undefined;
-        if (!readExactFd(fd, &magic4)) return;
-
-        if (std.mem.eql(u8, &magic4, &proto.MAGIC)) {
-            if (!handleNnt1Request(fd, magic4)) return;
-        } else if (std.mem.eql(u8, &magic4, "POST")) {
-            handleHttpPostRequest(fd, magic4);
-            return;
-        } else {
-            return;
+        if (c.poll(&fds, fds.len, 1000) < 0) continue;
+        const polled_at = nowNs();
+        for (fds[1..], 0..) |*p, i| {
+            if (p.fd < 0) continue;
+            var keep = true;
+            if (p.revents & c.POLL.IN != 0) {
+                requests[i] += 1;
+                keep = handleNnt1Request(p.fd) and requests[i] < max_requests;
+                last_active[i] = nowNs();
+            } else if (p.revents != 0 or polled_at -| last_active[i] >= idle_timeout_ns) {
+                keep = false;
+            }
+            if (!keep) {
+                _ = c.close(p.fd);
+                p.fd = -1;
+            }
+        }
+        if (fds[0].revents & c.POLL.IN != 0) {
+            const fd = c.accept(listen_fd, null, null);
+            if (fd < 0) continue;
+            for (fds[1..], 0..) |*p, i| {
+                if (p.fd >= 0) continue;
+                _ = c.setsockopt(fd, c.IPPROTO.TCP, 1, &one, @sizeOf(c_int)); // TCP_NODELAY
+                _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+                _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.SNDTIMEO, &write_timeout, @sizeOf(c.timeval));
+                p.fd = fd;
+                last_active[i] = nowNs();
+                requests[i] = 0;
+                break;
+            } else {
+                _ = c.close(fd);
+            }
         }
     }
 }
 
-fn handleNnt1Request(fd: c.fd_t, magic4: [4]u8) bool {
-    var rest_hdr: [20]u8 = undefined;
-    if (!readExactFd(fd, &rest_hdr)) return false;
-    var hdr: proto.RequestHeader = undefined;
-    @memcpy(std.mem.asBytes(&hdr)[0..4], &magic4);
-    @memcpy(std.mem.asBytes(&hdr)[4..24], &rest_hdr);
-
-    var em = SocketEmitter{ .fd = fd, .http_mode = false };
-    if (hdr.payload_bytes > g_slab.recv_buf.len) {
-        SocketEmitter.emit(&em, .err, "Payload exceeds static receive slab");
-        return false;
+fn readBefore(fd: c.fd_t, buf: []u8, deadline: u64) bool {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const remaining = deadline -| nowNs();
+        if (remaining == 0) return false;
+        var p: [1]c.pollfd = .{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
+        if (c.poll(&p, 1, @intCast((remaining + std.time.ns_per_ms - 1) / std.time.ns_per_ms)) <= 0) return false;
+        const n = c.read(fd, buf.ptr + off, buf.len - off);
+        if (n <= 0) return false;
+        off += @intCast(n);
     }
-    const payload = g_slab.recv_buf[0..hdr.payload_bytes];
-    if (!readExactFd(fd, payload)) return false;
+    return true;
+}
 
-    proto.ParsedRequest.parseZeroCopy(hdr, payload, &g_slab.parsed_req) catch {
-        SocketEmitter.emit(&em, .err, "Malformed NNT1 request");
+fn handleNnt1Request(fd: c.fd_t) bool {
+    const deadline = nowNs() + read_timeout_ns;
+    var hdr: wire.RequestHeader = undefined;
+    if (!readBefore(fd, std.mem.asBytes(&hdr)[0..4], deadline) or !std.mem.eql(u8, &hdr.magic, &wire.MAGIC)) return false;
+    if (!readBefore(fd, std.mem.asBytes(&hdr)[4..], deadline)) return false;
+
+    var em = SocketEmitter{ .fd = fd };
+    const max_seq = g_slab.engine.max_seq;
+    if (hdr.payload_bytes > maxPayload(max_seq)) {
+        em.emitError(error.PayloadTooLarge);
+        return false; // unread payload; stream cannot be resynchronized
+    }
+    if (hdr.flags & wire.FLAG_INFO != 0 and hdr.payload_bytes == 0 and hdr.n_msgs == 0 and hdr.flags == wire.FLAG_INFO) {
+        const info = [6]u32{ arch.WIRE_ARCH, max_seq, arch.MODEL_MAX_SEQ, @intCast(maxPayload(max_seq)), wire.MAX_MESSAGES, wire.MAX_TOOLS };
+        SocketEmitter.emit(&em, .info, std.mem.asBytes(&info));
+        return !em.write_failed;
+    }
+    const n: usize = hdr.payload_bytes;
+    const nt: usize = @min(wire.MAX_TOOLS, n / 8);
+    const nm: usize = @min(wire.MAX_MESSAGES, if (hdr.flags & wire.FLAG_EXTENDED_MESSAGES != 0) n / 12 else hdr.n_msgs);
+    const nc: usize = @min(wire.MAX_CALLS, n / 4);
+    const np: usize = @min(wire.MAX_PARAMS, n / 6);
+    const needed: usize = n + nt * @sizeOf(wire.ToolSpec) + nm * @sizeOf(wire.MessageView) + nc * @sizeOf(wire.ToolCallView) + np * @sizeOf(wire.ToolParamView) + 32;
+    var scratch: ?Workspace = Workspace.open(needed) catch |err| {
+        em.emitError(err);
         return false;
     };
-    const stats = executeRequest(&g_slab.parsed_req, &em, SocketEmitter.emit) catch |err| {
-        SocketEmitter.emit(&em, .err, @errorName(err));
-        return false;
+    defer if (scratch) |w| w.close();
+    var bytes: []u8 = scratch.?.bytes;
+    var req = wire.ParsedRequest{
+        .hdr = hdr,
+        .tools = Workspace.take(wire.ToolSpec, &bytes, nt),
+        .msgs = Workspace.take(wire.MessageView, &bytes, nm),
+        .tool_calls = Workspace.take(wire.ToolCallView, &bytes, nc),
+        .tool_params = Workspace.take(wire.ToolParamView, &bytes, np),
+    };
+    const payload = Workspace.take(u8, &bytes, n);
+    if (!readBefore(fd, payload, deadline)) return false;
+    if (hdr.flags & (~wire.KNOWN_FLAGS | wire.FLAG_INFO) != 0) {
+        em.emitError(error.InvalidFlags);
+        return !em.write_failed;
+    }
+    wire.ParsedRequest.parseZeroCopy(hdr, payload, &req) catch |err| {
+        em.emitError(err);
+        return !em.write_failed;
+    };
+    const stats = executeRequest(&req, &em, SocketEmitter.emit, &em, &scratch) catch |err| {
+        if (err == error.Cancelled) return false;
+        em.emitError(err);
+        return !em.write_failed;
     };
     SocketEmitter.emit(&em, .done, std.mem.asBytes(&stats));
     return !em.write_failed;
-}
-
-fn handleHttpPostRequest(fd: c.fd_t, magic4: [4]u8) void {
-    @memcpy(g_slab.recv_buf[0..4], &magic4);
-    var n_read: usize = 4;
-    var body_start: ?usize = null;
-    var content_len: usize = 0;
-
-    while (n_read < g_slab.recv_buf.len) {
-        const rc = c.read(fd, @ptrCast(&g_slab.recv_buf[n_read]), g_slab.recv_buf.len - n_read);
-        if (rc <= 0) return;
-        n_read += @intCast(rc);
-        if (body_start == null) {
-            if (std.mem.indexOf(u8, g_slab.recv_buf[0..n_read], "\r\n\r\n")) |sep| {
-                body_start = sep + 4;
-                content_len = parseHttpContentLength(g_slab.recv_buf[0..sep]);
-            }
-        }
-        if (body_start) |bs| {
-            if (n_read >= bs + content_len) break;
-        }
-    }
-    const bs = body_start orelse return;
-    const body = g_slab.recv_buf[bs..@min(bs + content_len, n_read)];
-
-    var em = SocketEmitter{ .fd = fd, .http_mode = true };
-    em.send(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n" ++
-            "Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
-    );
-    if (em.write_failed) return;
-
-    g_slab.parsed_req = .{
-        .hdr = .{
-            .magic = proto.MAGIC,
-            .payload_bytes = 0,
-            .max_tokens = 512,
-            .temp = 0.1,
-            .repeat_penalty = 1.1,
-            .top_k = 50,
-            .flags = proto.FLAG_ENABLE_THINKING,
-            .n_msgs = 1,
-        },
-    };
-    g_slab.parsed_req.n_msgs = 1;
-    g_slab.parsed_req.msgs[0] = .{
-        .role = .user,
-        .content = body,
-        .thinking = "",
-        .tc_start = 0,
-        .n_tool_calls = 0,
-    };
-
-    if (executeRequest(&g_slab.parsed_req, &em, SocketEmitter.emit)) |stats| {
-        SocketEmitter.emit(&em, .done, std.mem.asBytes(&stats));
-    } else |err| {
-        SocketEmitter.emit(&em, .err, @errorName(err));
-    }
-}
-
-fn parseHttpContentLength(headers: []const u8) usize {
-    var it = std.mem.splitSequence(u8, headers, "\r\n");
-    while (it.next()) |line| {
-        if (line.len > 15 and std.ascii.eqlIgnoreCase(line[0..15], "content-length:")) {
-            const trimmed = std.mem.trim(u8, line[15..], " \t");
-            return std.fmt.parseUnsigned(usize, trimmed, 10) catch 0;
-        }
-    }
-    return 0;
 }
 
 // ============================================================================
@@ -831,7 +790,8 @@ const ConsoleEmitter = struct {
             },
             .tool_param_end => _ = writeAllFd(1, ", "),
             .tool_call_end => _ = writeAllFd(1, ")\x1b[0m\n"),
-            .done, .err => {},
+            .tool_param_quote => _ = writeAllFd(1, "\""),
+            .done, .info, .err => {},
         }
     }
 };
@@ -846,7 +806,7 @@ fn printStats(label: []const u8, st: proto.DoneStats) void {
     else
         0;
     const dec_tps_x10: u64 = if (st.decode_ns > 0)
-        (@as(u64, st.generated_tokens) * 10_000_000_000) / st.decode_ns
+        (@as(u64, st.generated_tokens -| 1) * 10_000_000_000) / st.decode_ns
     else
         0;
     printStdout(
@@ -864,8 +824,7 @@ fn printStats(label: []const u8, st: proto.DoneStats) void {
 fn printOverheadAudit() void {
     const bss_bytes: u64 = @sizeOf(GlobalSlab);
     const gpu_scratch: u64 = metal4.SCRATCH_BYTES;
-    const total_overhead: u64 = bss_bytes + gpu_scratch;
-    assert(total_overhead < 1_000_000);
+    const total_overhead: u64 = permanent_bytes;
     const bss_kib_x10 = (bss_bytes * 10) / 1024;
     const gpu_kib_x10 = (gpu_scratch * 10) / 1024;
     const tot_kib_x10 = (total_overhead * 10) / 1024;
@@ -886,12 +845,29 @@ fn printOverheadAudit() void {
     );
 }
 
+fn benchRequest(hdr: wire.RequestHeader) wire.ParsedRequest {
+    return .{ .hdr = hdr, .msgs = g_slab.parsed_req.msgs, .tools = g_slab.parsed_req.tools, .tool_calls = g_slab.parsed_req.tool_calls, .tool_params = g_slab.parsed_req.tool_params };
+}
+
+fn runDiagnostics(parity: bool) !void {
+    var msgs: [4]wire.MessageView = undefined;
+    var tools: [1]wire.ToolSpec = undefined;
+    var calls: [1]wire.ToolCallView = undefined;
+    var params: [1]wire.ToolParamView = undefined;
+    g_slab.parsed_req = .{ .hdr = undefined, .msgs = &msgs, .tools = &tools, .tool_calls = &calls, .tool_params = &params };
+    if (parity) try runParityAndSpeedBench() else try runBenchmarkSuite();
+}
+
 fn runBenchmarkSuite() !void {
     printOverheadAudit();
     try runWarmupRequest();
 
     var em1 = ConsoleEmitter{};
     const st1 = try runBenchTurn1(&em1);
+    if (st1.stop_reason != @backingInt(wire.Stop.tool_calls) or
+        !std.mem.eql(u8, em1.fn_buf[0..em1.fn_len], "get_server_metrics") or
+        !std.mem.eql(u8, em1.key_buf[0..em1.key_len], "node_id") or
+        !std.mem.eql(u8, em1.val_buf[0..em1.val_len], "alpha-07")) return error.BenchmarkToolCallFailed;
     printStats("Turn 1 (Cold Prefill + Tool Call)", st1);
 
     var em2 = ConsoleEmitter{};
@@ -904,18 +880,16 @@ fn runBenchmarkSuite() !void {
 }
 
 fn runWarmupRequest() !void {
-    g_slab.parsed_req = .{
-        .hdr = .{
-            .magic = proto.MAGIC,
-            .payload_bytes = 0,
-            .max_tokens = 2,
-            .temp = 0.0,
-            .repeat_penalty = 1.0,
-            .top_k = 1,
-            .flags = proto.FLAG_ENABLE_THINKING | proto.FLAG_RESET_CACHE,
-            .n_msgs = 1,
-        },
-    };
+    g_slab.parsed_req = benchRequest(.{
+        .magic = proto.MAGIC,
+        .payload_bytes = 0,
+        .max_tokens = 2,
+        .temp = 0.0,
+        .repeat_penalty = 1.0,
+        .top_k = 1,
+        .flags = proto.FLAG_ENABLE_THINKING | proto.FLAG_RESET_CACHE,
+        .n_msgs = 1,
+    });
     g_slab.parsed_req.n_msgs = 1;
     g_slab.parsed_req.msgs[0] = .{
         .role = .user,
@@ -928,24 +902,22 @@ fn runWarmupRequest() !void {
     const Noop = struct {
         fn f(_: *anyopaque, _: proto.FrameKind, _: []const u8) void {}
     };
-    _ = try executeRequest(&g_slab.parsed_req, &dummy, Noop.f);
+    _ = try executeRequest(&g_slab.parsed_req, &dummy, Noop.f, null, null);
     g_slab.engine.resetCache();
 }
 
 fn runBenchTurn1(em1: *ConsoleEmitter) !proto.DoneStats {
     printStdout("=== Test 1: Streaming <think> + Tool Call Extraction (Greedy) ===\n", .{});
-    g_slab.parsed_req = .{
-        .hdr = .{
-            .magic = proto.MAGIC,
-            .payload_bytes = 0,
-            .max_tokens = 256,
-            .temp = 0.0,
-            .repeat_penalty = 1.05,
-            .top_k = 1,
-            .flags = proto.FLAG_ENABLE_THINKING,
-            .n_msgs = 2,
-        },
-    };
+    g_slab.parsed_req = benchRequest(.{
+        .magic = proto.MAGIC,
+        .payload_bytes = 0,
+        .max_tokens = 256,
+        .temp = 0.0,
+        .repeat_penalty = 1.05,
+        .top_k = 1,
+        .flags = proto.FLAG_ENABLE_THINKING,
+        .n_msgs = 2,
+    });
     g_slab.parsed_req.n_tools = 1;
     g_slab.parsed_req.tools[0] = .{
         .name = "get_server_metrics",
@@ -969,7 +941,7 @@ fn runBenchTurn1(em1: *ConsoleEmitter) !proto.DoneStats {
         .tc_start = 0,
         .n_tool_calls = 0,
     };
-    return executeRequest(&g_slab.parsed_req, em1, ConsoleEmitter.emit);
+    return executeRequest(&g_slab.parsed_req, em1, ConsoleEmitter.emit, null, null);
 }
 
 fn runBenchTurn2(em1: *const ConsoleEmitter, em2: *ConsoleEmitter) !proto.DoneStats {
@@ -979,11 +951,11 @@ fn runBenchTurn2(em1: *const ConsoleEmitter, em2: *ConsoleEmitter) !proto.DoneSt
     g_slab.parsed_req.n_tool_calls = 1;
     g_slab.parsed_req.n_tool_params = 1;
     g_slab.parsed_req.tool_params[0] = .{
-        .key = if (em1.key_len > 0) em1.key_buf[0..em1.key_len] else "node_id",
-        .val = if (em1.val_len > 0) em1.val_buf[0..em1.val_len] else "alpha-07",
+        .key = em1.key_buf[0..em1.key_len],
+        .val = em1.val_buf[0..em1.val_len],
     };
     g_slab.parsed_req.tool_calls[0] = .{
-        .fn_name = if (em1.fn_len > 0) em1.fn_buf[0..em1.fn_len] else "get_server_metrics",
+        .fn_name = em1.fn_buf[0..em1.fn_len],
         .param_start = 0,
         .n_params = 1,
     };
@@ -1002,7 +974,7 @@ fn runBenchTurn2(em1: *const ConsoleEmitter, em2: *ConsoleEmitter) !proto.DoneSt
         .tc_start = 0,
         .n_tool_calls = 0,
     };
-    return executeRequest(&g_slab.parsed_req, em2, ConsoleEmitter.emit);
+    return executeRequest(&g_slab.parsed_req, em2, ConsoleEmitter.emit, null, null);
 }
 
 fn runBenchTurn3(em3: *ConsoleEmitter) !proto.DoneStats {
@@ -1016,7 +988,7 @@ fn runBenchTurn3(em3: *ConsoleEmitter) !proto.DoneStats {
         .tc_start = 0,
         .n_tool_calls = 0,
     };
-    return executeRequest(&g_slab.parsed_req, em3, ConsoleEmitter.emit);
+    return executeRequest(&g_slab.parsed_req, em3, ConsoleEmitter.emit, null, null);
 }
 
 fn runBinaryClient(port: u16, prompt: []const u8) !void {
@@ -1033,12 +1005,12 @@ fn runBinaryClient(port: u16, prompt: []const u8) !void {
     };
     if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) < 0) return error.ConnectFailed;
 
-    var pbuf: [8192]u8 = undefined;
-    if (40 + prompt.len > pbuf.len) return error.PromptTooLong;
+    var pbuf: [40]u8 = undefined;
+    if (prompt.len > maxPayload(arch.MODEL_MAX_SEQ) - 16) return error.PromptTooLong;
     const hdr = proto.RequestHeader{
         .magic = proto.MAGIC,
         .payload_bytes = @intCast(4 + 12 + prompt.len),
-        .max_tokens = 512,
+        .max_tokens = 0,
         .temp = 0.0,
         .repeat_penalty = 1.05,
         .top_k = 1,
@@ -1053,31 +1025,32 @@ fn runBinaryClient(port: u16, prompt: []const u8) !void {
     pbuf[31] = 0;
     std.mem.writeInt(u32, pbuf[32..36], @intCast(prompt.len), .little);
     std.mem.writeInt(u32, pbuf[36..40], 0, .little);
-    @memcpy(pbuf[40 .. 40 + prompt.len], prompt);
-    if (!writeAllFd(fd, pbuf[0 .. 40 + prompt.len])) return error.SendFailed;
+    if (!writeAllFd(fd, &pbuf) or !writeAllFd(fd, prompt)) return error.SendFailed;
 
     var em = ConsoleEmitter{};
     var fbuf: [65536]u8 = undefined;
     const max_frames: usize = 1 << 20;
     for (0..max_frames) |_| {
         var fhdr: [4]u8 = undefined;
-        if (!readExactFd(fd, &fhdr)) break;
-        const kind: proto.FrameKind = @fromBackingInt(fhdr[0]);
+        if (!readExactFd(fd, &fhdr)) return error.UnexpectedEof;
+        const kind = std.enums.fromInt(proto.FrameKind, fhdr[0]) orelse return error.UnknownFrame;
         const flen: usize = @as(usize, fhdr[2]) | (@as(usize, fhdr[3]) << 8);
-        if (flen > 0 and !readExactFd(fd, fbuf[0..flen])) break;
+        if (flen > 0 and !readExactFd(fd, fbuf[0..flen])) return error.UnexpectedEof;
         if (kind == .done and flen == @sizeOf(proto.DoneStats)) {
             if (em.in_think) _ = writeAllFd(1, "</think>\x1b[0m\n");
             var st: proto.DoneStats = undefined;
             @memcpy(std.mem.asBytes(&st), fbuf[0..@sizeOf(proto.DoneStats)]);
             printStats("NNT1 Wire Stream Complete", st);
-            break;
+            if (st.stop_reason == @backingInt(wire.Stop.invalid_tool_call)) return error.InvalidToolCall;
+            return;
         } else if (kind == .err) {
             printStdout("\n[Server Error]: {s}\n", .{fbuf[0..flen]});
-            break;
+            return error.RequestFailed;
         } else {
             ConsoleEmitter.emit(&em, kind, fbuf[0..flen]);
         }
     }
+    return error.TooManyFrames;
 }
 
 fn runParityAndSpeedBench() !void {
@@ -1088,22 +1061,20 @@ fn runParityAndSpeedBench() !void {
 
 fn runParityCheck() !void {
     printStdout(
-        "=== Parity Check vs llama.cpp (temp=0, rep_pen=1.0, no-think, 64 tok) ===\n",
+        "=== Greedy Smoke Test (temp=0, rep_pen=1.0, no-think, 64 tok) ===\n",
         .{},
     );
     g_slab.engine.resetCache();
-    g_slab.parsed_req = .{
-        .hdr = .{
-            .magic = proto.MAGIC,
-            .payload_bytes = 0,
-            .max_tokens = 64,
-            .temp = 0.0,
-            .repeat_penalty = 1.0,
-            .top_k = 1,
-            .flags = proto.FLAG_RESET_CACHE,
-            .n_msgs = 1,
-        },
-    };
+    g_slab.parsed_req = benchRequest(.{
+        .magic = proto.MAGIC,
+        .payload_bytes = 0,
+        .max_tokens = 64,
+        .temp = 0.0,
+        .repeat_penalty = 1.0,
+        .top_k = 1,
+        .flags = proto.FLAG_RESET_CACHE,
+        .n_msgs = 1,
+    });
     g_slab.parsed_req.n_msgs = 1;
     g_slab.parsed_req.msgs[0] = .{
         .role = .user,
@@ -1113,8 +1084,8 @@ fn runParityCheck() !void {
         .n_tool_calls = 0,
     };
     var em_p = ConsoleEmitter{};
-    const st_p = try executeRequest(&g_slab.parsed_req, &em_p, ConsoleEmitter.emit);
-    printStats("Parity (19 tok -> 64 gen)", st_p);
+    const st_p = try executeRequest(&g_slab.parsed_req, &em_p, ConsoleEmitter.emit, null, null);
+    printStats("Greedy", st_p);
 }
 
 fn runHighTempAudit() !void {
@@ -1126,15 +1097,16 @@ fn runHighTempAudit() !void {
     g_slab.parsed_req.hdr.temp = 1.0;
     g_slab.parsed_req.hdr.top_k = 64;
     var em_ht = ConsoleEmitter{};
-    const st_ht = try executeRequest(&g_slab.parsed_req, &em_ht, ConsoleEmitter.emit);
-    const audit = g_slab.engine.auditLastTopK(64);
+    const st_ht = try executeRequest(&g_slab.parsed_req, &em_ht, ConsoleEmitter.emit, null, null);
     printStats("High-Temp (temp=1.0, top_k=64)", st_ht);
+    const audit = g_slab.engine.auditLastTopK();
     printStdout(
         "[Top-64 Audit] GPU vs CPU Exact Match: {d}/64 | " ++
             "Shadowed Collisions Eliminated: {d} | " ++
             "Sampled in True Top-64: {} | Max Logit Diff: {d:.5}\n\n",
         .{ audit.matched, audit.shadowed_in_old, audit.sampled_in_topk, audit.max_logit_diff },
     );
+    if (audit.matched != 64 or !audit.sampled_in_topk or audit.max_logit_diff > 0.002) return error.SamplingAuditFailed;
 }
 
 fn runThroughputBench() !void {
@@ -1157,18 +1129,16 @@ fn runThroughputBench() !void {
     };
     for (sizes) |s| {
         g_slab.engine.resetCache();
-        g_slab.parsed_req = .{
-            .hdr = .{
-                .magic = proto.MAGIC,
-                .payload_bytes = 0,
-                .max_tokens = s.gen,
-                .temp = 0.0,
-                .repeat_penalty = 1.0,
-                .top_k = 1,
-                .flags = proto.FLAG_RESET_CACHE,
-                .n_msgs = 1,
-            },
-        };
+        g_slab.parsed_req = benchRequest(.{
+            .magic = proto.MAGIC,
+            .payload_bytes = 0,
+            .max_tokens = s.gen,
+            .temp = 0.0,
+            .repeat_penalty = 1.0,
+            .top_k = 1,
+            .flags = proto.FLAG_RESET_CACHE,
+            .n_msgs = 1,
+        });
         g_slab.parsed_req.n_msgs = 1;
         g_slab.parsed_req.msgs[0] = .{
             .role = .raw,
@@ -1177,7 +1147,7 @@ fn runThroughputBench() !void {
             .tc_start = 0,
             .n_tool_calls = 0,
         };
-        const st = try executeRequest(&g_slab.parsed_req, &dummy, Noop.f);
+        const st = try executeRequest(&g_slab.parsed_req, &dummy, Noop.f, null, null);
         printStats(s.label, st);
     }
 }

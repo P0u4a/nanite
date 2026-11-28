@@ -1,101 +1,110 @@
 # Nanite
 
-Nanite is a fast and tiny (zero-heap-allocation) inference server for running local models with as little runtime overhead as possible. Currently performance is tuned for Apple M3/M4 devices. It supports models in `GGUF` format.
+Nanite is a small, single-worker inference server for Apple Silicon and Metal 4. It serves text, reasoning, and tool calls over **NNT1** on `127.0.0.1`. There is no HTTP endpoint.
 
-### Supported Models (more to come)
+## Supported models (more to come)
 
-- Gemma 4 E4B
-- LFM 3 1.7B
+Each build targets one checkpoint layout:
 
-## Performance
+| Build option | Supported GGUF | Model context (prompt + completion) |
+| --- | --- | ---: |
+| `-Darch=gemma4` (default) | [`google/gemma-4-E4B-it-qat-q4_0-gguf`](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf) / `gemma-4-E4B_q4_0-it.gguf` | 131,072 tokens |
+| `-Darch=lfm3` | [`LiquidAI/LFM3-1.7B-GGUF`](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) / `LFM3-1.7B-QAD-Q4_0.gguf` | 262,144 tokens |
 
-![benchmarks](./gemma4_e4b_benchmarks.png)
+## Build and run
 
-## Build & Run
+Use Zig 0.17 and a macOS release with Metal 4.
 
 ```sh
-# Build (requires Zig 0.17.0)
-zig build
-
-# Run end-to-end verification & performance benchmark (thinking, tool call, prefix cache reuse)
-./zig-out/bin/nanite bench --max-seq 32768
-
-# Start the inference server (default port 8080, default 8192 context)
-./zig-out/bin/nanite serve --port 8080 --max-seq 32768
-
-# Query over the zero-JSON NNT1 binary wire protocol
-./zig-out/bin/nanite client --port 8080 "Explain how gated short convolutions work in 3 bullet points."
-
-# Or test with curl
-curl -sN http://127.0.0.1:8080 -d "What is 19 * 23?"
+zig build -Darch=lfm3
+MODEL=$(hf download LiquidAI/LFM3-1.7B-GGUF LFM3-1.7B-QAD-Q4_0.gguf)
+./zig-out/bin/nanite serve --model "$MODEL" --max-seq 262144 --port 8080
+./zig-out/bin/nanite client --port 8080 'What is 19 * 23?'
 ```
 
-## Architecture
+Without `--model`, Nanite looks for the matching checkpoint under `~/.cache/huggingface/hub`. An explicit missing path is an error. The loader checks the architecture, model metadata, and ordered tensor names/shapes/types and extents before dispatching Metal. Arbitrary quantizations, reordered tensor layouts, and multimodal projectors are not supported.
 
-Model architecture is determined at compile time. The engine embeds Metal kernels directly into the binary. There are no heap allocators.
+The default context is 8,192 tokens. Larger contexts require more KV memory (LFM3 allocates about 3 GiB of KV/state at 256K). Long cold prefill is expensive, even when the full context fits. Use the same system prompt, tools, and unchanged conversation prefix across turns to reuse model state.
 
-### Keeping Runtime Overhead Under 1 MB
+## Using Nanite from an agent harness
 
-Permanent runtime overhead is defined as everything resident in memory outside model weights and the KV cache.
+[`clients/nnt1.py`](clients/nnt1.py) is a Python 3.10+ provider client. It supports capability discovery, exact rendered prompt counting, streaming text/reasoning callbacks, cancellation, and typed tool call replay. Install `jsonschema` for tool calls (`python3 -m pip install -r clients/requirements.txt`). The client validates model calls and exposes them only after the terminal frame; the harness still owns tool execution, permissions, retries, and transcript compaction.
 
-- All CPU state lives in a single static memory block (~740 KiB total), with no dynamic heap allocations.
-- The GGUF file is memory-mapped once and exposed directly to Metal, so the GPU reads weights straight from the OS page cache with zero copies.
-- Decode reuses a single 224 KiB shared GPU buffer, split into an 8 KiB control region, 40 KiB for residual state, 20 KiB for normalized activations, and 156 KiB shared across attention, feed-forward, and final output stages.
+```python
+# PYTHONPATH=clients python3 your_agent.py
+from nnt1 import Message, Nanite, Tool
 
-#### Ephemeral Prefill Scratch
+lookup = Tool("lookup_color", "Look up a label's color.", {
+    "type": "object", "properties": {"label": {"type": "string"}},
+    "required": ["label"], "additionalProperties": False,
+})
+history = [Message("user", "Use lookup_color to find the color of label demo.")]
+with Nanite() as model:
+    budget_left = model.info.context - model.count(history, [lookup])
+    if budget_left == 0:
+        raise ValueError("Compact the transcript before continuing")
+    first = model.complete(history, [lookup], max_tokens=min(512, budget_left))
+    if first.message.tool_calls:
+        history.append(first.message)
+        for call in first.message.tool_calls:
+            # Replace this mock result with your harness's approved tool execution.
+            history.append(Message("tool", '{"color":"blue"}', tool_call_id=call.id))
+        print(model.complete(history, [lookup]).message.content)
+```
 
-Multi-token prefill temporarily maps a dedicated GPU scratch buffer and unmaps it immediately before decode begins. This gives fast long-context prefill without inflating permanent memory overhead.
+One request may be in flight per connection. Idle connections do not occupy the inference worker; active requests are serialized. `cancel()` closes the connection and stops server work at a decode step or prefill chunk boundary. Reconnect for the next turn. The server does not promise tenant isolation and should not be exposed to an untrusted network. Partial requests have a 5-second read deadline, blocked writes have a 2-second socket timeout, and idle connections expire after 5 minutes.
 
-### Zero-Copy Tokenizer
+## Inference and memory
 
-Instead of allocating 262,144 token strings on the heap (typically 20–50 MiB), Nanite leaves every token string inside the memory-mapped GGUF file and stores only two static lookup tables (~696.5 KiB total on Gemma 4):
+- Weights are memory-mapped into a Metal buffer without copying. The tokenizers reference strings directly in the mapped GGUF and use packed lookup tables.
+- Model-specific kernels implement chunked prefill, grouped-query and sliding-window attention, LFM3 short convolutions, double-buffered decode, and exact on-device top-k sampling (up to 64).
+- One live KV sequence and its checkpoints are reused across requests with matching prefixes. A bounded index stores 128-bit BLAKE3 fingerprints of 256-token blocks, exact recent token IDs, and checkpoint fingerprints. The index and the last-64 repetition history work across the entire configured context.
+- Permanent application-owned overhead is compile-time checked to remain **under 1,000,000 bytes** for both engines: about **940 KiB for Gemma** and **930 KiB for LFM3** including serving bookkeeping. This is the static state and permanent GPU scratch, not process RSS; it excludes model weights, KV/recurrent state and checkpoints, driver/runtime allocations, and transient scratch.
+- The receive buffer and parsed request views are demand-paged and unmapped after tokenization. The rendered-token workspace is unmapped after prefill. Temporary GPU scratch is also released before decode. There is no application heap allocator. A full-sized request can temporarily exceed 1 MB, even excluding KV.
 
-- **Anchor Table:** Records the byte offset of every 64th token in the GGUF file. Decoding any token ID walks at most 63 length-prefixed entries from its nearest anchor.
-- **Bit-Packed Hash Table:** Packs 2 entries into every 5 bytes across 278,528 slots, cutting table memory by 37.5% compared to standard 32-bit entries.
+## NNT1 wire protocol
 
-### GPU Memory Alignment & Metal 4 Execution
-
-- **Single-Buffer Model Layout:** Because GGUF tensors are 32-byte aligned, Nanite binds the entire model as one Metal buffer and addresses every weight tensor using compact scaled 32-bit offsets inside a small shared table (~4.5 KiB). Compile-time checks keep CPU and GPU layouts strictly in sync.
-- **Pre-Built Resource Tables:** At startup, Nanite pre-populates immutable GPU argument tables for every layer and registers its permanent buffers with the command queue once. During generation, layers run without re-binding buffers or re-validating memory residency on every dispatch.
-- **Double-Buffered Asynchronous Decode:** Because every decode step runs the same sequence of GPU operations and reads the incoming token from shared memory, Nanite alternates between two reusable command buffers. While the GPU computes the current token from one buffer, the CPU prepares the next step's instructions in the other. The instant the GPU finishes, the CPU updates the new token ID in shared memory and immediately submits the waiting buffer — hiding CPU preparation overhead behind GPU execution.
-- **On-GPU Exact Top-K Sampling:** Copying all 262,144 output scores back to the CPU would move ~1 MiB per token. Instead, the GPU tracks an exact top-K (up to 64) candidate list in parallel across threadgroups and reduces them on-device to a single winning token ID, with no approximation or dropped candidates.
-
-### Binary Wire Format (`NNT1`)
-
-Nanite auto-detects the protocol from the first 4 bytes on each TCP connection: `NNT\x01` enters persistent keep-alive binary mode (up to 10,000 requests/connection), while `POST` serves a plain-text HTTP fallback.
-
-**Request (`Client -> Server`):** A fixed **24-byte little-endian header** followed by length-prefixed binary records:
+Integers and floats are little-endian. A `24`-byte header is followed by `payload_bytes`:
 
 ```text
-[24 B Header]
-  magic:          4 bytes ("NNT\x01")
-  payload_bytes:  uint32
-  max_tokens:     uint32
-  temp:           float32
-  repeat_penalty: float32
-  top_k:          uint16
-  flags:          uint8   (bit 0: enable_thinking, bit 1: preserve_thinking, bit 2: reset_cache)
-  n_msgs:         uint8
-
-[payload_bytes]
-  n_tools (uint16), reserved (uint16)
-  Tools[n_tools]:       name_len, desc_len, schema_len, name, desc, schema
-  Messages[n_msgs]:     role (0=system..4=raw), n_tool_calls, content_len, thinking_len, content, thinking
-                        ToolCalls[n_tool_calls]: fn_len, n_params, fn_name, Params[key, value]
+Header        magic[4]="NNT\x01", payload_bytes:u32, max_tokens:u32,
+              temp:f32, repeat_penalty:f32, top_k:u16, flags:u8, n_msgs:u8
+Payload       n_tools:u16, extended_n_msgs:u16
+Tool          name_len:u16, desc_len:u16, schema_len:u32, name, description, schema_json
+Message       role:u8, n_tool_calls:u8, tool_ref:u16, content_len:u32, thinking_len:u32,
+              content, thinking, ToolCall[n_tool_calls]
+ToolCall      name_len:u16, n_params:u16, name, Parameter[n_params]
+Parameter     key_len:u16, value_len:u32, key, value
 ```
 
-**Response (`Server -> Client`):** Tokens stream through a model-specific parser that buffers incomplete trailing UTF-8 bytes (so multi-byte characters never split across chunks) and emits **4-byte framed packets**:
+- Roles: `0` system, `1` user, `2` assistant, `3` tool, `4` raw. Content and values are UTF-8; tool names and top-level parameter names use 1–256 ASCII letters, digits, `_`, `-`, or `.`. Raw mode is for trusted preformatted prompts. Tool schemas guide generation; the server does not constrain sampling to a schema.
+- Flags: `0x01` enable thinking; `0x02` preserve thinking; `0x04` reset prefix cache; `0x08` count rendered tokens without GPU execution or changing the cache; `0x10` use extended message count and result references; `0x20` use model-native argument replay; `0x40` query server capabilities.
+- Legacy messages use `n_msgs` and zero `extended_n_msgs` and `tool_ref`. Extended messages set `n_msgs=0`; `tool_ref` is a 1-based index into the request's flattened `ToolCall` records. A result references a call on the preceding assistant turn; explicit duplicates are rejected. LFM3 requires one result per call in a referenced group and renders them in call order. In legacy mode results are positional. The adapter maps its opaque call IDs to these indices.
+- `max_tokens=0` allows up to 512 tokens or the remaining capacity, whichever is smaller. `top_k=0` selects the engine default; `top_k=1` or `temp=0` gives greedy sampling. `repeat_penalty=0` means disabled.
+- At most 8,192 messages (255 with the legacy header), 256 tool definitions, 8,192 historical calls, and 32,768 historical arguments per request. Payload limit is `16 * configured_context + 65536` bytes. The model's context is counting tokens, not bytes.
+- With `0x20`, Gemma arguments use native literals with `<|"|>` delimiters and may contain arrays and nested objects. The quote frame disambiguates native quotes from text. Without this flag, Gemma's historical argument values are treated as strings. LFM3 parameters are text, with JSON for structured values; the client uses the tool schema to interpret them.
 
-```text
-[4 B Frame Header]  kind (uint8) | reserved (0) | length (uint16 LE)
-[length B Payload]  raw bytes
+Response frames use `kind:u8, reserved:u8=0, length:u16, payload[length]`:
+
+| Kind | Frame | Payload |
+| --- | --- | --- |
+| `0x01` / `0x02` | `think_delta` / `text_delta` | UTF-8 text |
+| `0x03` / `0x04` / `0x05` | `tool_call_start` / `tool_param_start` / `tool_param_delta` | UTF-8 function name, parameter key, or value fragment |
+| `0x06` / `0x07` | `tool_param_end` / `tool_call_end` | Empty |
+| `0x08` | `done` | `prompt_tokens:u32, cached_tokens:u32, generated_tokens:u32, stop_reason:u32, prefill_ns:u64, decode_ns:u64` |
+| `0x09` | `tool_param_quote` | Empty; Gemma delimiter when flag `0x20` is set |
+| `0x0a` | `info` | Six `u32`s: architecture (`1` Gemma, `2` LFM3), configured context, model context, payload limit, message limit, tool limit |
+| `0xff` | `err` | Named error as UTF-8 |
+
+`done` reasons: `0` EOS, `1` token limit, `2` complete tool call(s), `3` malformed or incomplete tool call (discard the call stream), `4` count only. A completed call does not require an additional EOS token. A capability query sends only the header with the `0x40` flag and both lengths zero; `info` is terminal. `err` is terminal; a request with an unread payload (e.g. exceeding the byte limit) also closes the connection. Keep the connection open in both directions through the terminal frame. Up to 16 connections and 10,000 requests per connection are supported.
+
+## Verification
+
+```sh
+zig build test                                      # wire, prefix, and parser unit tests
+./zig-out/bin/nanite bench --model "$MODEL"         # asserts a tool call and prints prefix reuse
+./zig-out/bin/nanite check --model "$MODEL"         # CPU vs GPU top-64 audit and greedy smoke tests
+python3 tests/integration.py ./zig-out/bin/nanite --model "$MODEL" --context 262144
 ```
 
-| `kind`          | Frame                                                            | Payload                                                                                       |
-| :-------------- | :--------------------------------------------------------------- | :-------------------------------------------------------------------------------------------- |
-| `0x01` / `0x02` | `think_delta` / `text_delta`                                     | Valid UTF-8 text chunk                                                                        |
-| `0x03`..`0x07`  | `tool_call_start`, `tool_param_start/delta/end`, `tool_call_end` | Structured streamed tool-call events                                                          |
-| `0x08`          | `done`                                                           | 32-byte completion summary (prompt/cached/generated token counts, stop reason, timings in ns) |
-| `0xFF`          | `err`                                                            | Error message                                                                                 |
-
-Small frames (up to 508 bytes) are packed together with their 4-byte header into a single buffer so each streamed chunk goes out in one network write.
+The integration test checks the exact prompt limit, runs real prefill beyond 3K, compares warm and cold results, exercises typed tool round-trips and stop reasons, and tests disconnect cancellation. Pass `--full-prefill` to also generate a token at the final position of the entire context; this can take a long time on a cold cache. An optional `--llama-completion PATH --model FILE` checks a greedy raw completion against a llama.cpp build that supports the checkpoint.

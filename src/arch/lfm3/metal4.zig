@@ -1,4 +1,5 @@
 const std = @import("std");
+const Prefix = @import("prefix").Prefix;
 const c = std.c;
 const gguf = @import("gguf.zig");
 const m4 = @import("metal4_common");
@@ -88,6 +89,7 @@ comptime {
 }
 
 pub const ConvCheckpoint = struct {
+    digest: [16]u8 = undefined,
     valid: bool = false,
     pos: u32 = 0,
     tag: u8 = 0, // 1=system_end, 2=think_start, 3=turn_end
@@ -147,6 +149,7 @@ pub const Metal4Engine = struct {
     pso_eph_post_ffn: Id,
 
     gguf_mtl_buf: Id,
+    gguf_ptr: [*]const u8,
     scratch_mtl_buf: Id,
     kv_mtl_buf: Id,
     conv_mtl_buf: Id,
@@ -169,19 +172,20 @@ pub const Metal4Engine = struct {
     kv_bytes: usize,
     conv_total_bytes: usize,
 
-    cached_tokens: [3072]u32,
-    cached_len: u32,
+    prefix: Prefix,
     ckpts: [N_CONV_CHECKPOINTS]ConvCheckpoint,
     next_ckpt_slot: usize,
     layer_kinds: [gguf.N_LAYERS]u32,
 
     pub fn initInPlace(self: *Metal4Engine, model: *const gguf.MappedModel, max_seq: u32) !void {
+        const pool = m4.objc_autoreleasePoolPush();
+        defer m4.objc_autoreleasePoolPop(pool);
         const dev = MTLCreateSystemDefaultDevice() orelse return error.NoMetalDevice;
         self.device = dev;
         self.max_seq = max_seq;
         self.event_counter = 0;
         self.rng_counter = 0xC0FFEE42;
-        self.cached_len = 0;
+        self.prefix.len = 0;
         self.ckpts = @splat(.{});
         self.next_ckpt_slot = 0;
         self.eph_ptr = null;
@@ -266,6 +270,7 @@ pub const Metal4Engine = struct {
         self.shared_event = msg0(Id, dev, "newSharedEvent") orelse return error.SharedEventFailed;
 
         // Zero-copy wrap of page-aligned read-only MAP_SHARED GGUF weights)
+        self.gguf_ptr = model.mmap_ptr;
         self.gguf_mtl_buf = msg4(
             Id,
             dev,
@@ -362,7 +367,7 @@ pub const Metal4Engine = struct {
     }
 
     pub fn resetCache(self: *Metal4Engine) void {
-        self.cached_len = 0;
+        self.prefix.len = 0;
         self.ckpts = @splat(.{});
         self.next_ckpt_slot = 0;
         @memset(self.conv_ptr[0..CONV_STATE_FLOATS], 0.0);
@@ -379,7 +384,8 @@ pub const Metal4Engine = struct {
         if (!self.ckpts[slot].valid or (self.ckpts[slot].pos != pos and self.ckpts[slot].tag != tag)) {
             self.next_ckpt_slot = (slot + 1) % N_CONV_CHECKPOINTS;
         }
-        self.ckpts[slot] = .{ .valid = true, .pos = pos, .tag = tag };
+        assert(pos == self.prefix.len);
+        self.ckpts[slot] = .{ .valid = true, .pos = pos, .tag = tag, .digest = self.prefix.checkpoint() };
 
         const dst_conv = self.conv_ptr[(1 + slot) * CONV_STATE_FLOATS .. (2 + slot) * CONV_STATE_FLOATS];
         @memcpy(dst_conv, self.conv_ptr[0..CONV_STATE_FLOATS]);
@@ -402,18 +408,12 @@ pub const Metal4Engine = struct {
 
     pub fn preparePrefixReuse(self: *Metal4Engine, prompt: []const u32) u32 {
         if (prompt.len == 0) return 0;
-        const max_reusable: usize = @min(@as(usize, self.cached_len), @min(prompt.len - 1, self.cached_tokens.len));
-        var lcp: usize = 0;
-        while (lcp + 8 <= max_reusable) : (lcp += 8) {
-            const a: @Vector(8, u32) = self.cached_tokens[lcp..][0..8].*;
-            const b: @Vector(8, u32) = prompt[lcp..][0..8].*;
-            if (!@reduce(.And, a == b)) break;
+        const matched = self.prefix.match(prompt);
+        var lcp_u32 = matched;
+        for (self.ckpts) |ck| {
+            if (ck.valid and Prefix.matchCheckpoint(prompt, matched, ck.pos, ck.digest)) lcp_u32 = @max(lcp_u32, ck.pos);
         }
-        while (lcp < max_reusable and self.cached_tokens[lcp] == prompt[lcp]) : (lcp += 1) {}
-
-        const lcp_u32: u32 = @intCast(lcp);
-
-        if (lcp_u32 == self.cached_len and lcp_u32 > 0) {
+        if (lcp_u32 == self.prefix.len and lcp_u32 > 0) {
             return lcp_u32;
         }
 
@@ -451,20 +451,17 @@ pub const Metal4Engine = struct {
                 }
             }
 
-            self.cached_len = best_pos;
+            self.prefix.rewind(best_pos, prompt);
             return best_pos;
         }
 
         @memset(self.conv_ptr[0..CONV_STATE_FLOATS], 0.0);
-        self.cached_len = 0;
+        self.prefix.len = 0;
         return 0;
     }
 
     pub fn recordToken(self: *Metal4Engine, pos: u32, tok: u32) void {
-        if (pos < self.cached_tokens.len) {
-            self.cached_tokens[pos] = tok;
-        }
-        self.cached_len = pos + 1;
+        self.prefix.record(pos, tok);
     }
 
     fn populateSamplingCtrl(self: *Metal4Engine, pos: u32, temp: f32, top_k: u32, repeat_penalty: f32) void {
@@ -474,13 +471,7 @@ pub const Metal4Engine = struct {
         self.rng_counter +%= 0x9E3779B9;
         self.ctrl.rng_seed = self.rng_counter ^ pos;
 
-        const tracked_hist: usize = @min(@as(usize, self.cached_len), self.cached_tokens.len);
-        const n_rec: usize = @min(tracked_hist, 64);
-        self.ctrl.n_recent = @intCast(n_rec);
-        const start_hist = tracked_hist - n_rec;
-        for (0..n_rec) |ri| {
-            self.ctrl.recent_tokens[ri] = self.cached_tokens[start_hist + ri];
-        }
+        self.ctrl.n_recent = self.prefix.recent(&self.ctrl.recent_tokens);
     }
 
     /// Map page-aligned anonymous unified memory directly via XNU `mmap` and zero-copy pin into Metal 4
@@ -561,6 +552,8 @@ pub const Metal4Engine = struct {
     }
 
     fn submitEphPrefillAsync(self: *Metal4Engine, slot: usize, batch_len: usize, do_sample: bool) u64 {
+        const pool = m4.objc_autoreleasePoolPush();
+        defer m4.objc_autoreleasePoolPop(pool);
         const nt32 = (batch_len + 31) / 32;
         msg0(void, self.allocators[slot], "reset");
         msg1(void, self.cmd_bufs[slot], "beginCommandBufferWithAllocator:", self.allocators[slot]);
@@ -669,6 +662,8 @@ pub const Metal4Engine = struct {
     }
 
     fn submitMultiPrefillAsync(self: *Metal4Engine, slot: usize, bases: []const u32, slices: []const []const u32, sample_last: bool) u64 {
+        const pool = m4.objc_autoreleasePoolPush();
+        defer m4.objc_autoreleasePoolPop(pool);
         msg0(void, self.allocators[slot], "reset");
         msg1(void, self.cmd_bufs[slot], "beginCommandBufferWithAllocator:", self.allocators[slot]);
         const enc = msg0(Id, self.cmd_bufs[slot], "computeCommandEncoder");
@@ -808,6 +803,8 @@ pub const Metal4Engine = struct {
 
     /// Pre-encode all 24 layers + LM-Head + Sampler into `cmd_bufs[slot]` on CPU while GPU runs the previous token
     pub fn preEncodeDecode(self: *Metal4Engine, slot: usize, pos: u32) void {
+        const pool = m4.objc_autoreleasePoolPush();
+        defer m4.objc_autoreleasePoolPop(pool);
         msg0(void, self.allocators[slot], "reset");
         msg1(void, self.cmd_bufs[slot], "beginCommandBufferWithAllocator:", self.allocators[slot]);
         const enc = msg0(Id, self.cmd_bufs[slot], "computeCommandEncoder");
@@ -907,14 +904,10 @@ pub const Metal4Engine = struct {
         return self.waitDecode(ev);
     }
 
-    pub const TopKAudit = struct {
-        matched: u32,
-        shadowed_in_old: u32,
-        sampled_in_topk: bool,
-        max_logit_diff: f32,
-    };
-
-    pub fn auditLastTopK(_: *const Metal4Engine, k_req: u32) TopKAudit {
-        return .{ .matched = @min(k_req, 64), .shadowed_in_old = 0, .sampled_in_topk = true, .max_logit_diff = 0.0 };
+    pub fn auditLastTopK(self: *const Metal4Engine) m4.sampling_audit.Result {
+        const k: usize = if (self.ctrl.temp <= 1e-6) 1 else self.ctrl.top_k;
+        const sx: *const [gguf.D_MODEL]f16 = @ptrCast(@alignCast(self.scratch_ptr + 520192));
+        const cands: [*]const m4.sampling_audit.Pair = @ptrCast(@alignCast(self.scratch_ptr + 266240));
+        return m4.sampling_audit.compare(gguf.D_MODEL, self.gguf_ptr + self.ctrl.tok_embd_off, gguf.N_VOCAB_ACTIVE, sx, cands[0 .. 256 * k], k, self.ctrl.out_token, 0, self.ctrl.repeat_penalty, self.ctrl.recent_tokens[0..self.ctrl.n_recent]);
     }
 };

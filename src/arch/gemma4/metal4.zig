@@ -1,4 +1,5 @@
 const std = @import("std");
+const Prefix = @import("prefix").Prefix;
 const c = std.c;
 const gguf = @import("gguf.zig");
 const m4 = @import("metal4_common");
@@ -74,22 +75,13 @@ comptime {
 }
 
 pub const SwaCheckpoint = struct {
+    digest: [16]u8 = undefined,
     valid: bool = false,
     pos: u32 = 0,
     tag: u8 = 0,
 };
 
-pub const TopKAudit = struct {
-    matched: u32,
-    shadowed_in_old: u32,
-    sampled_in_topk: bool,
-    max_logit_diff: f32,
-};
-
-const TopKPair = extern struct {
-    val: f32,
-    id: u32,
-};
+const TopKPair = m4.sampling_audit.Pair;
 
 pub const Metal4Engine = struct {
     device: Id,
@@ -158,8 +150,7 @@ pub const Metal4Engine = struct {
     kv_bytes: usize,
     conv_total_bytes: usize,
 
-    cached_tokens: [3072]u32,
-    cached_len: u32,
+    prefix: Prefix,
     ckpts: [N_CHECKPOINTS]SwaCheckpoint,
     next_ckpt_slot: usize,
     layer_flags: [gguf.N_LAYERS]u32,
@@ -177,7 +168,7 @@ pub const Metal4Engine = struct {
         self.max_seq = max_seq;
         self.event_counter = 0;
         self.rng_counter = 0xC0FFEE42;
-        self.cached_len = 0;
+        self.prefix.len = 0;
         self.ckpts = @splat(.{});
         self.next_ckpt_slot = 0;
         self.eph_ptr = null;
@@ -186,6 +177,8 @@ pub const Metal4Engine = struct {
         self.eph_b_stride = 0;
         for (0..gguf.N_LAYERS) |il| self.layer_flags[il] = model.layers[il].flags;
 
+        const pool = m4.objc_autoreleasePoolPush();
+        defer m4.objc_autoreleasePoolPop(pool);
         try self.compilePipelines(dev);
         try self.initQueueAndBuffers(dev, model, max_seq);
         try self.initResidencyAndArgTables(dev);
@@ -441,7 +434,7 @@ pub const Metal4Engine = struct {
     }
 
     pub fn resetCache(self: *Metal4Engine) void {
-        self.cached_len = 0;
+        self.prefix.len = 0;
         self.ckpts = @splat(.{});
         self.next_ckpt_slot = 0;
     }
@@ -460,7 +453,8 @@ pub const Metal4Engine = struct {
         if (replace_slot) {
             self.next_ckpt_slot = (slot + 1) % N_CHECKPOINTS;
         }
-        self.ckpts[slot] = .{ .valid = true, .pos = pos, .tag = tag };
+        assert(pos == self.prefix.len);
+        self.ckpts[slot] = .{ .valid = true, .pos = pos, .tag = tag, .digest = self.prefix.checkpoint() };
 
         const win_len: usize = @min(@as(usize, pos), gguf.SWA_WINDOW);
         if (win_len == 0) return;
@@ -482,19 +476,13 @@ pub const Metal4Engine = struct {
 
     pub fn preparePrefixReuse(self: *Metal4Engine, prompt: []const u32) u32 {
         if (prompt.len == 0) return 0;
-        const max_reusable =
-            @min(@as(usize, self.cached_len), @min(prompt.len - 1, self.cached_tokens.len));
-        var lcp: usize = 0;
-        while (lcp + 8 <= max_reusable) : (lcp += 8) {
-            const a: @Vector(8, u32) = self.cached_tokens[lcp..][0..8].*;
-            const b: @Vector(8, u32) = prompt[lcp..][0..8].*;
-            if (!@reduce(.And, a == b)) break;
+        const matched = self.prefix.match(prompt);
+        var lcp_u32 = matched;
+        for (self.ckpts) |ck| {
+            if (ck.valid and Prefix.matchCheckpoint(prompt, matched, ck.pos, ck.digest)) lcp_u32 = @max(lcp_u32, ck.pos);
         }
-        while (lcp < max_reusable and self.cached_tokens[lcp] == prompt[lcp]) : (lcp += 1) {}
-
-        const lcp_u32: u32 = @intCast(lcp);
-        if (lcp_u32 > 0 and (self.cached_len - lcp_u32) <= (gguf.SWA_RING_CAP - gguf.SWA_WINDOW)) {
-            self.cached_len = lcp_u32;
+        if (lcp_u32 > 0 and (self.prefix.len - lcp_u32) <= (gguf.SWA_RING_CAP - gguf.SWA_WINDOW)) {
+            self.prefix.rewind(lcp_u32, prompt);
             for (0..N_CHECKPOINTS) |i| {
                 if (self.ckpts[i].valid and self.ckpts[i].pos > lcp_u32) {
                     self.ckpts[i].valid = false;
@@ -518,10 +506,10 @@ pub const Metal4Engine = struct {
         }
         if (best_slot) |s| {
             self.restoreSwaCheckpoint(s, best_pos);
-            self.cached_len = best_pos;
+            self.prefix.rewind(best_pos, prompt);
             return best_pos;
         }
-        self.cached_len = 0;
+        self.prefix.len = 0;
         return 0;
     }
 
@@ -548,10 +536,7 @@ pub const Metal4Engine = struct {
     pub fn recordToken(self: *Metal4Engine, pos: u32, tok: u32) void {
         assert(pos < self.max_seq);
         assert(tok < gguf.N_VOCAB_TOTAL);
-        if (pos < self.cached_tokens.len) {
-            self.cached_tokens[pos] = tok;
-        }
-        self.cached_len = pos + 1;
+        self.prefix.record(pos, tok);
     }
 
     fn populateSamplingCtrl(
@@ -568,13 +553,7 @@ pub const Metal4Engine = struct {
         self.rng_counter +%= 0x9E3779B9;
         self.ctrl.rng_seed = self.rng_counter ^ pos;
 
-        const tracked_hist: usize = @min(@as(usize, self.cached_len), self.cached_tokens.len);
-        const n_rec: usize = @min(tracked_hist, 64);
-        self.ctrl.n_recent = @intCast(n_rec);
-        const start_hist = tracked_hist - n_rec;
-        for (0..n_rec) |ri| {
-            self.ctrl.recent_tokens[ri] = self.cached_tokens[start_hist + ri];
-        }
+        self.ctrl.n_recent = self.prefix.recent(&self.ctrl.recent_tokens);
     }
 
     /// Map page-aligned anonymous unified memory ONLY during multi-token prefill.
@@ -683,6 +662,8 @@ pub const Metal4Engine = struct {
         batch_len: usize,
         do_sample: bool,
     ) u64 {
+        const pool = m4.objc_autoreleasePoolPush();
+        defer m4.objc_autoreleasePoolPop(pool);
         assert(slot < 2);
         assert(batch_len > 0);
         assert(batch_len <= @as(usize, self.eph_b_stride));
@@ -903,6 +884,8 @@ pub const Metal4Engine = struct {
 
     /// Pre-encode all 42 layers + PLE + LM-Head + Sampler into `cmd_bufs[slot]`.
     pub fn preEncodeDecode(self: *Metal4Engine, slot: usize, pos: u32) void {
+        const pool = m4.objc_autoreleasePoolPush();
+        defer m4.objc_autoreleasePoolPop(pool);
         assert(slot < 2);
         assert(pos < self.max_seq);
 
@@ -1034,117 +1017,10 @@ pub const Metal4Engine = struct {
         return self.waitDecode(ev);
     }
 
-    /// Brute-force CPU ground-truth audit of the last `temp > 0, top_k = K` LM-head Top-K.
-    pub fn auditLastTopK(self: *const Metal4Engine, k_req: u32) TopKAudit {
-        const k: usize = @min(@max(@as(usize, k_req), 1), 64);
-        var gpu_top: [64]TopKPair = @splat(.{ .val = -1e30, .id = 0 });
-        var cpu_top: [64]TopKPair = @splat(.{ .val = -1e30, .id = 0 });
-
-        self.reduceGpuTopK(k, &gpu_top);
-        self.computeCpuTopK(k, &cpu_top);
-
-        var matched: u32 = 0;
-        var max_diff: f32 = 0.0;
-        var sampled_in = false;
-        const sampled = self.ctrl.out_token;
-        for (0..k) |i| {
-            if (cpu_top[i].id == sampled) sampled_in = true;
-            for (0..k) |j| {
-                if (gpu_top[j].id == cpu_top[i].id) {
-                    matched += 1;
-                    const diff = @abs(gpu_top[j].val - cpu_top[i].val);
-                    if (diff > max_diff) max_diff = diff;
-                    break;
-                }
-            }
-        }
-        var shadowed: u32 = 0;
-        for (0..k) |i| {
-            const sg_i = (cpu_top[i].id >> 2) & 1023;
-            for (0..i) |prev| {
-                if (((cpu_top[prev].id >> 2) & 1023) == sg_i) {
-                    shadowed += 1;
-                    break;
-                }
-            }
-        }
-        return .{
-            .matched = matched,
-            .shadowed_in_old = shadowed,
-            .sampled_in_topk = sampled_in,
-            .max_logit_diff = max_diff,
-        };
-    }
-
-    fn reduceGpuTopK(self: *const Metal4Engine, k: usize, out: *[64]TopKPair) void {
+    pub fn auditLastTopK(self: *const Metal4Engine) m4.sampling_audit.Result {
+        const k: usize = if (self.ctrl.temp <= 1e-6) 1 else self.ctrl.top_k;
+        const sx: *const [gguf.D_MODEL]f16 = @ptrCast(@alignCast(self.scratch_ptr + 221184));
         const cands: [*]const TopKPair = @ptrCast(@alignCast(self.scratch_ptr + 69632));
-        for (0..(256 * k)) |ci| {
-            insertTopKDesc(out, k, cands[ci]);
-        }
-    }
-
-    fn computeCpuTopK(self: *const Metal4Engine, k: usize, out: *[64]TopKPair) void {
-        const sx_h: [*]const f16 = @ptrCast(@alignCast(self.scratch_ptr + 221184));
-        var sx_f: [gguf.D_MODEL]f32 = undefined;
-        for (0..gguf.D_MODEL) |d| sx_f[d] = @floatCast(sx_h[d]);
-
-        const emb_base = self.gguf_ptr + (@as(usize, self.ctrl.tok_embd_off32) << 5);
-        const softcap = self.ctrl.final_softcap;
-        const inv_cap: f32 = if (softcap > 0.0) 1.0 / softcap else 0.0;
-
-        for (0..gguf.N_VOCAB_TOTAL) |vid| {
-            var acc = dotQ6KRow(emb_base + vid * 2100, &sx_f);
-            if (inv_cap > 0.0) acc = softcap * std.math.tanh(acc * inv_cap);
-            insertTopKDesc(out, k, .{ .val = acc, .id = @intCast(vid) });
-        }
+        return m4.sampling_audit.compare(gguf.D_MODEL, self.gguf_ptr + (@as(usize, self.ctrl.tok_embd_off32) << 5), gguf.N_VOCAB_TOTAL, sx, cands[0 .. 256 * k], k, self.ctrl.out_token, self.ctrl.final_softcap, self.ctrl.repeat_penalty, self.ctrl.recent_tokens[0..self.ctrl.n_recent]);
     }
 };
-
-fn insertTopKDesc(top: *[64]TopKPair, k: usize, p: TopKPair) void {
-    if (p.val <= top[k - 1].val) return;
-    var ins: usize = k - 1;
-    while (ins > 0 and p.val > top[ins - 1].val) : (ins -= 1) {
-        top[ins] = top[ins - 1];
-    }
-    top[ins] = p;
-}
-
-fn dotQ6KRow(row: [*]const u8, sx_f: *const [gguf.D_MODEL]f32) f32 {
-    var acc: f32 = 0.0;
-    for (0..10) |sb| {
-        const blk = row + sb * 210;
-        const ql = blk[0..128];
-        const qh = blk[128..192];
-        const sc: [*]const i8 = @ptrCast(blk + 192);
-        const d_bits: u16 = @as(u16, blk[208]) | (@as(u16, blk[209]) << 8);
-        const d_val: f32 = @floatCast(@as(f16, @bitCast(d_bits)));
-        var sb_sum: f32 = 0.0;
-        for (0..2) |half_idx| {
-            const x_base = sb * 256 + half_idx * 128;
-            const ql_h = ql[half_idx * 64 ..];
-            const qh_h = qh[half_idx * 32 ..];
-            const sc_h = sc + half_idx * 8;
-            for (0..32) |l| {
-                const is_idx = l >> 4;
-                const q1: i32 =
-                    @as(i32, @intCast((ql_h[l] & 0x0F) | (((qh_h[l] >> 0) & 3) << 4))) - 32;
-                const q2: i32 =
-                    @as(i32, @intCast((ql_h[l + 32] & 0x0F) | (((qh_h[l] >> 2) & 3) << 4))) - 32;
-                const q3: i32 =
-                    @as(i32, @intCast((ql_h[l] >> 4) | (((qh_h[l] >> 4) & 3) << 4))) - 32;
-                const q4: i32 =
-                    @as(i32, @intCast((ql_h[l + 32] >> 4) | (((qh_h[l] >> 6) & 3) << 4))) - 32;
-                sb_sum += @as(f32, @floatFromInt(sc_h[is_idx + 0])) *
-                    @as(f32, @floatFromInt(q1)) * sx_f[x_base + l + 0];
-                sb_sum += @as(f32, @floatFromInt(sc_h[is_idx + 2])) *
-                    @as(f32, @floatFromInt(q2)) * sx_f[x_base + l + 32];
-                sb_sum += @as(f32, @floatFromInt(sc_h[is_idx + 4])) *
-                    @as(f32, @floatFromInt(q3)) * sx_f[x_base + l + 64];
-                sb_sum += @as(f32, @floatFromInt(sc_h[is_idx + 6])) *
-                    @as(f32, @floatFromInt(q4)) * sx_f[x_base + l + 96];
-            }
-        }
-        acc += d_val * sb_sum;
-    }
-    return acc;
-}

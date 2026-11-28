@@ -40,6 +40,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    const prefix = b.createModule(.{
+        .root_source_file = b.path("src/prefix.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    arch_mod.addImport("prefix", prefix);
     arch_mod.addImport("gguf_common", gguf_common);
     arch_mod.addImport("wire", wire);
     arch_mod.addImport("metal4_common", metal4_common);
@@ -58,6 +64,7 @@ pub fn build(b: *std.Build) void {
     });
 
     exe.root_module.addImport("arch", arch_mod);
+    exe.root_module.addImport("wire", wire);
     exe.root_module.linkFramework("Metal", .{});
     exe.root_module.linkFramework("Foundation", .{});
     exe.root_module.linkSystemLibrary("objc", .{});
@@ -70,4 +77,22 @@ pub fn build(b: *std.Build) void {
 
     const run_step = b.step("run", "Run nanite");
     run_step.dependOn(&run_cmd.step);
+
+    const test_step = b.step("test", "Run wire, model protocol, and prefix tests");
+    // Protocol tests are model-independent but exercise both renderer/parser modules.
+    inline for (.{ "gemma4", "lfm3" }) |name| {
+        const module = b.createModule(.{
+            .root_source_file = b.path("src/arch/" ++ name ++ "/protocol.zig"),
+            .target = target,
+            .optimize = .debug,
+            .link_libc = true,
+        });
+        module.addImport("wire", wire);
+        module.addImport("gguf_common", gguf_common);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
+    }
+    for ([_][]const u8{ "src/wire.zig", "src/prefix.zig" }) |path| {
+        const module = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = .debug });
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
+    }
 }

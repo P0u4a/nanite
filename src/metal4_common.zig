@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const sampling_audit = @import("sampling_audit.zig");
 
 pub const Id = ?*anyopaque;
 pub const Sel = ?*anyopaque;
@@ -8,6 +9,8 @@ pub extern "c" fn MTLCreateSystemDefaultDevice() Id;
 pub extern "c" fn objc_getClass(name: [*:0]const u8) Class;
 pub extern "c" fn sel_registerName(name: [*:0]const u8) Sel;
 pub extern "c" fn objc_msgSend() void;
+pub extern "c" fn objc_autoreleasePoolPush() *anyopaque;
+pub extern "c" fn objc_autoreleasePoolPop(pool: *anyopaque) void;
 
 pub const MTLSize = extern struct {
     width: usize,

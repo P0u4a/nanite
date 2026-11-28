@@ -89,6 +89,145 @@ pub inline fn readAnchoredToken(
     return readGgufStr(gguf_buf, &pos);
 }
 
+const Cursor = struct {
+    buf: []const u8,
+    pos: usize = 0,
+
+    fn take(self: *Cursor, n: u64) ![]const u8 {
+        if (n > self.buf.len - self.pos) return error.TruncatedGguf;
+        const start = self.pos;
+        self.pos += @intCast(n);
+        return self.buf[start..self.pos];
+    }
+
+    fn read(self: *Cursor, comptime T: type) !T {
+        return std.mem.readInt(T, (try self.take(@sizeOf(T)))[0..@sizeOf(T)], .little);
+    }
+
+    fn str(self: *Cursor) ![]const u8 {
+        return self.take(try self.read(u64));
+    }
+
+    fn skip(self: *Cursor, t: u32) !void {
+        const sz = scalarSize(t);
+        if (sz != 0) {
+            _ = try self.take(sz);
+        } else if (t == 8) {
+            _ = try self.str();
+        } else if (t == 9) {
+            const elem = try self.read(u32);
+            const count = try self.read(u64);
+            const bytes = scalarSize(elem);
+            if (bytes != 0) {
+                if (count > (self.buf.len - self.pos) / bytes) return error.TruncatedGguf;
+                _ = try self.take(count * bytes);
+            } else if (elem == 8 and count <= 1_048_576) {
+                for (0..count) |_| _ = try self.str();
+            } else return error.UnsupportedGgufMetadata;
+        } else return error.UnsupportedGgufMetadata;
+    }
+};
+
+/// The Metal pipelines are compiled for a checkpoint layout, not generic GGUF.
+/// Fingerprint the ordered name/shape/type directory (not the offsets or weights)
+/// and check each tensor's byte extent before any CPU or GPU consumer can read it.
+pub fn validateLayout(buf: []const u8, comptime arch: []const u8, comptime context: u32, comptime vocab: u32, comptime layout: []const u8) !void {
+    var c0 = Cursor{ .buf = buf };
+    if (!std.mem.eql(u8, try c0.take(4), "GGUF")) return error.InvalidGgufMagic;
+    const version = try c0.read(u32);
+    if (version < 2 or version > 3) return error.UnsupportedGgufVersion;
+    const n_tensors = try c0.read(u64);
+    const n_meta = try c0.read(u64);
+    if (n_tensors == 0 or n_tensors > 1024 or n_meta > 4096) return error.UnsupportedModelLayout;
+    var found_arch = false;
+    var found_context = false;
+    var found_vocab = false;
+    var found_swa = false;
+    var found_kv = false;
+    var found_shared = !std.mem.eql(u8, arch, "gemma4");
+    for (0..n_meta) |_| {
+        const key = try c0.str();
+        const ty = try c0.read(u32);
+        if (std.mem.eql(u8, key, "general.architecture")) {
+            if (found_arch or ty != 8 or !std.mem.eql(u8, try c0.str(), arch)) return error.UnsupportedModelArchitecture;
+            found_arch = true;
+        } else if (std.mem.eql(u8, key, arch ++ ".context_length")) {
+            if (found_context or ty != 4 or try c0.read(u32) != context) return error.UnsupportedContextLength;
+            found_context = true;
+        } else if (std.mem.eql(u8, key, "general.alignment")) {
+            if (ty != 4 or try c0.read(u32) != 32) return error.UnsupportedGgufAlignment;
+        } else if (std.mem.eql(u8, key, "tokenizer.ggml.tokens")) {
+            if (found_vocab or ty != 9 or try c0.read(u32) != 8 or try c0.read(u64) != vocab) return error.UnsupportedTokenizer;
+            for (0..vocab) |_| _ = try c0.str();
+            found_vocab = true;
+        } else if (std.mem.eql(u8, key, arch ++ ".attention.shared_kv_layers")) {
+            if (found_shared or (ty != 4 and ty != 5) or try c0.read(u32) != 18) return error.UnsupportedModelLayout;
+            found_shared = true;
+        } else if (std.mem.eql(u8, key, arch ++ ".attention.sliding_window_pattern")) {
+            const gemma = comptime std.mem.eql(u8, arch, "gemma4");
+            const n: usize = if (gemma) 42 else 24;
+            if (found_swa or ty != 9 or try c0.read(u32) != 7 or try c0.read(u64) != n) return error.UnsupportedModelLayout;
+            for (try c0.take(n), 0..) |v, i| {
+                const swa = if (gemma) i % 6 != 5 else i >= 4 and i <= 20 and i % 4 == 0;
+                if (v != @intFromBool(swa)) return error.UnsupportedModelLayout;
+            }
+            found_swa = true;
+        } else if (std.mem.eql(u8, key, arch ++ ".attention.head_count_kv")) {
+            if (found_kv) return error.UnsupportedModelLayout;
+            if (comptime std.mem.eql(u8, arch, "gemma4")) {
+                if (ty != 4 or try c0.read(u32) != 2) return error.UnsupportedModelLayout;
+            } else {
+                if (ty != 9) return error.UnsupportedModelLayout;
+                const elem = try c0.read(u32);
+                if ((elem != 4 and elem != 5) or try c0.read(u64) != 24) return error.UnsupportedModelLayout;
+                for (0..24) |i| {
+                    if (try c0.read(u32) != (if (i >= 2 and i % 2 == 0) @as(u32, 4) else 0)) return error.UnsupportedModelLayout;
+                }
+            }
+            found_kv = true;
+        } else if (std.mem.eql(u8, key, arch ++ ".attention.layer_norm_rms_epsilon") or
+            std.mem.eql(u8, key, arch ++ ".rope.freq_base") or std.mem.eql(u8, key, arch ++ ".rope.freq_base_swa") or
+            std.mem.eql(u8, key, arch ++ ".final_logit_softcapping"))
+        {
+            if (ty != 6) return error.UnsupportedGgufMetadata;
+            const v: f32 = @bitCast(try c0.read(u32));
+            if (!std.math.isFinite(v) or v <= 0) return error.UnsupportedGgufMetadata;
+        } else try c0.skip(ty);
+    }
+    if (!(found_arch and found_context and found_vocab and found_swa and found_kv and found_shared)) return error.MissingModelMetadata;
+    if (c0.pos > 64 * 1024 * 1024) return error.UnsupportedGgufMetadata;
+
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var end: u64 = 0;
+    for (0..n_tensors) |_| {
+        const start = c0.pos;
+        _ = try c0.str();
+        const nd = try c0.read(u32);
+        if (nd == 0 or nd > 4) return error.UnsupportedModelLayout;
+        const row = try c0.read(u64);
+        var rows: u64 = 1;
+        for (1..nd) |_| rows = std.math.mul(u64, rows, try c0.read(u64)) catch return error.UnsupportedModelLayout;
+        const ty = try c0.read(u32);
+        hash.update(buf[start..c0.pos]);
+        const block: u64, const size: u64 = switch (ty) {
+            0 => .{ 1, 4 }, // F32
+            1 => .{ 1, 2 }, // F16
+            2 => .{ 32, 18 }, // Q4_0
+            14 => .{ 256, 210 }, // Q6_K
+            else => return error.UnsupportedTensorType,
+        };
+        if (row == 0 or rows == 0 or row % block != 0) return error.UnsupportedModelLayout;
+        const n_blocks = std.math.mul(u64, row / block, rows) catch return error.UnsupportedModelLayout;
+        const bytes = std.math.mul(u64, n_blocks, size) catch return error.UnsupportedModelLayout;
+        const off = try c0.read(u64);
+        if (off < end or off % 32 != 0) return error.InvalidTensorOffset;
+        end = std.math.add(u64, off, bytes) catch return error.InvalidTensorOffset;
+    }
+    const data_start = std.mem.alignForward(usize, c0.pos, 32);
+    if (data_start > buf.len or end > buf.len - data_start) return error.TruncatedGguf;
+    if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), layout)) return error.UnsupportedModelLayout;
+}
+
 /// Resolve a GGUF file inside the local Hugging Face Hub cache (`~/.cache/huggingface/hub/...`).
 pub fn resolveHfSnapshot(
     out_buf: *[512]u8,

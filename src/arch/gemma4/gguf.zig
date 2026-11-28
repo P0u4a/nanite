@@ -10,6 +10,7 @@ pub const scalarSize = common.scalarSize;
 pub const hashBytes = common.hashBytes;
 pub const readAnchoredToken = common.readAnchoredToken;
 
+pub const MODEL_MAX_SEQ: u32 = 131072;
 pub const N_LAYERS: usize = 42;
 pub const N_GLOBAL_KV_LAYERS: usize = 4; // layers 5, 11, 17, 23
 pub const N_SWA_KV_LAYERS: usize = 20; // layers 0..4, 6..10, 12..16, 18..22
@@ -87,18 +88,10 @@ pub const MappedModel = struct {
     final_logit_softcap: f32,
     layers: [N_LAYERS]LayerDesc,
 
-    pub fn open(path_z: [*:0]const u8) !MappedModel {
-        var fd = c.open(path_z, .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
+    pub fn open(path_z: ?[*:0]const u8) !MappedModel {
         var fallback_buf: [512]u8 = undefined;
-        if (fd < 0) {
-            if (common.resolveHfSnapshot(
-                &fallback_buf,
-                "models--google--gemma-4-E4B-it-qat-q4_0-gguf",
-                "gemma-4-E4B_q4_0-it.gguf",
-            )) |alt_z| {
-                fd = c.open(alt_z, .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
-            }
-        }
+        const path = path_z orelse common.resolveHfSnapshot(&fallback_buf, "models--google--gemma-4-E4B-it-qat-q4_0-gguf", "gemma-4-E4B_q4_0-it.gguf") orelse return error.ModelFileNotFound;
+        const fd = c.open(path, .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
         if (fd < 0) return error.ModelFileNotFound;
         defer _ = c.close(fd);
 
@@ -142,6 +135,7 @@ pub const MappedModel = struct {
         };
         errdefer m.deinit();
 
+        try common.validateLayout(base[0..file_size], "gemma4", MODEL_MAX_SEQ, N_VOCAB_TOTAL, "d37881335f32ed68548152e1516a6be8aa3b6d4ed8893ad27fadea2261b92ffd");
         try m.parseHeader();
         m.validateLoadedModel();
         return m;

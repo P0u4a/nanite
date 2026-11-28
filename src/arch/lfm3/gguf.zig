@@ -10,6 +10,7 @@ pub const skipGgufVal = common.skipGgufVal;
 pub const hashBytes = common.hashBytes;
 pub const readAnchoredToken = common.readAnchoredToken;
 
+pub const MODEL_MAX_SEQ: u32 = 262144;
 pub const N_LAYERS: usize = 24;
 pub const N_CONV_LAYERS: usize = 13;
 pub const N_ATTN_LAYERS: usize = 11; // 6 global + 5 sliding-window
@@ -72,18 +73,10 @@ pub const MappedModel = struct {
     rope_base_swa: f32,
     layers: [N_LAYERS]LayerDesc,
 
-    pub fn open(path_z: [*:0]const u8) !MappedModel {
-        var fd = c.open(path_z, .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
+    pub fn open(path_z: ?[*:0]const u8) !MappedModel {
         var fallback_buf: [512]u8 = undefined;
-        if (fd < 0) {
-            if (common.resolveHfSnapshot(
-                &fallback_buf,
-                "models--LiquidAI--LFM3-1.7B-GGUF",
-                "LFM3-1.7B-QAD-Q4_0.gguf",
-            )) |alt_z| {
-                fd = c.open(alt_z, .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
-            }
-        }
+        const path = path_z orelse common.resolveHfSnapshot(&fallback_buf, "models--LiquidAI--LFM3-1.7B-GGUF", "LFM3-1.7B-QAD-Q4_0.gguf") orelse return error.ModelFileNotFound;
+        const fd = c.open(path, .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
         if (fd < 0) return error.ModelFileNotFound;
         defer _ = c.close(fd);
 
@@ -103,8 +96,6 @@ pub const MappedModel = struct {
         if (raw == c.MAP_FAILED) return error.MmapFailed;
         // Advise sequential/willneed for fast page table prefault
         const aligned_raw: *align(16384) anyopaque = @alignCast(raw);
-        _ = c.madvise(aligned_raw, file_size, c.MADV.WILLNEED);
-
         const base: [*]align(16384) const u8 = @ptrCast(aligned_raw);
         var m = MappedModel{
             .mmap_ptr = base,
@@ -123,7 +114,10 @@ pub const MappedModel = struct {
         };
         errdefer m.deinit();
 
+        if (file_size > std.math.maxInt(u32)) return error.UnsupportedModelLayout;
+        try common.validateLayout(base[0..file_size], "lfm3", MODEL_MAX_SEQ, N_VOCAB_TOTAL, "41769771710dcbbe53f5e28d6c4110783f3da4d7753564c61e549a06c0b6c994");
         try m.parseHeader();
+        _ = c.madvise(aligned_raw, file_size, c.MADV.WILLNEED);
         return m;
     }
 

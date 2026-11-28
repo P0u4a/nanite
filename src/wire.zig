@@ -8,6 +8,17 @@ pub const MAGIC = [4]u8{ 'N', 'N', 'T', 1 };
 pub const FLAG_ENABLE_THINKING: u8 = 1 << 0;
 pub const FLAG_PRESERVE_THINKING: u8 = 1 << 1;
 pub const FLAG_RESET_CACHE: u8 = 1 << 2;
+pub const FLAG_COUNT_ONLY: u8 = 1 << 3;
+pub const FLAG_EXTENDED_MESSAGES: u8 = 1 << 4;
+pub const FLAG_NATIVE_ARGS: u8 = 1 << 5;
+pub const FLAG_INFO: u8 = 1 << 6;
+pub const KNOWN_FLAGS: u8 = 0x7f;
+pub const MAX_MESSAGES: usize = 8192;
+pub const MAX_TOOLS: usize = 256;
+pub const MAX_CALLS: usize = 8192;
+pub const MAX_PARAMS: usize = 32768;
+
+pub const Stop = enum(u32) { eos = 0, length = 1, tool_calls = 2, invalid_tool_call = 3, counted = 4 };
 
 pub const Role = enum(u8) {
     system = 0,
@@ -41,6 +52,8 @@ pub const FrameKind = enum(u8) {
     tool_param_end = 0x06,
     tool_call_end = 0x07,
     done = 0x08,
+    tool_param_quote = 0x09, // Gemma native string delimiter (opt-in)
+    info = 0x0a,
     err = 0xFF,
 };
 
@@ -48,7 +61,7 @@ pub const DoneStats = extern struct {
     prompt_tokens: u32,
     cached_tokens: u32,
     generated_tokens: u32,
-    stop_reason: u32, // 0=eos, 1=max_tokens, 2=tool_call
+    stop_reason: u32, // see Stop
     prefill_ns: u64,
     decode_ns: u64,
 };
@@ -80,7 +93,14 @@ pub const MessageView = struct {
     thinking: []const u8,
     tc_start: u16,
     n_tool_calls: u16,
+    tool_ref: u16 = 0, // 1-based index in request's tool_calls (0 = positional legacy association)
 };
+
+pub fn validName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 256) return false;
+    for (name) |b| if (!(std.ascii.isAlphanumeric(b) or b == '_' or b == '-' or b == '.')) return false;
+    return true;
+}
 
 pub const TemplateMarks = struct {
     system_end_pos: u32 = 0,
@@ -91,13 +111,13 @@ pub const EmitFn = *const fn (ctx: *anyopaque, kind: FrameKind, payload: []const
 
 pub const ParsedRequest = struct {
     hdr: RequestHeader,
-    tools: [16]ToolSpec = undefined,
+    tools: []ToolSpec = &.{},
     n_tools: usize = 0,
-    msgs: [32]MessageView = undefined,
+    msgs: []MessageView = &.{},
     n_msgs: usize = 0,
-    tool_calls: [32]ToolCallView = undefined,
+    tool_calls: []ToolCallView = &.{},
     n_tool_calls: usize = 0,
-    tool_params: [64]ToolParamView = undefined,
+    tool_params: []ToolParamView = &.{},
     n_tool_params: usize = 0,
 
     pub fn parseZeroCopy(hdr: RequestHeader, payload: []const u8, out: *ParsedRequest) !void {
@@ -108,15 +128,18 @@ pub const ParsedRequest = struct {
         out.n_tool_params = 0;
 
         var pos: usize = 0;
-        try parseTools(payload, &pos, out);
-        try parseMessages(hdr.n_msgs, payload, &pos, out);
+        const ext_msgs = try parseTools(payload, &pos, out);
+        const extended = hdr.flags & FLAG_EXTENDED_MESSAGES != 0;
+        if ((extended and hdr.n_msgs != 0) or (!extended and ext_msgs != 0)) return error.InvalidMessageCount;
+        try parseMessages(if (extended) ext_msgs else hdr.n_msgs, payload, &pos, out);
+        if (pos != payload.len) return error.TrailingPayload;
     }
 };
 
-fn parseTools(payload: []const u8, pos: *usize, out: *ParsedRequest) !void {
-    if (pos.* + 4 > payload.len) return error.TruncatedPayload;
+fn parseTools(payload: []const u8, pos: *usize, out: *ParsedRequest) !u16 {
+    if (payload.len < 4) return error.TruncatedPayload;
     const n_tools = readU16(payload, pos);
-    _ = readU16(payload, pos);
+    const ext_msgs = readU16(payload, pos);
     if (n_tools > out.tools.len) return error.TooManyTools;
 
     for (0..n_tools) |ti| {
@@ -127,18 +150,23 @@ fn parseTools(payload: []const u8, pos: *usize, out: *ParsedRequest) !void {
         const name = try readSlice(payload, pos, n_len);
         const desc = try readSlice(payload, pos, d_len);
         const params = try readSlice(payload, pos, p_len);
+        if (!validName(name)) return error.InvalidToolName;
         out.tools[ti] = .{ .name = name, .description = desc, .params_schema_json = params };
     }
     out.n_tools = n_tools;
+    return ext_msgs;
 }
 
-fn parseMessages(n_msgs: u8, payload: []const u8, pos: *usize, out: *ParsedRequest) !void {
+fn parseMessages(n_msgs: u16, payload: []const u8, pos: *usize, out: *ParsedRequest) !void {
     if (n_msgs > out.msgs.len) return error.TooManyMessages;
+    var last_asst: ?MessageView = null;
+    var seen_refs: [256]bool = @splat(false);
     for (0..n_msgs) |mi| {
         if (pos.* + 12 > payload.len) return error.TruncatedPayload;
         const role_raw = payload[pos.*];
         const n_tc = payload[pos.* + 1];
-        pos.* += 4;
+        pos.* += 2;
+        const tool_ref = readU16(payload, pos);
         const c_len = readU32(payload, pos);
         const t_len = readU32(payload, pos);
         const content = try readSlice(payload, pos, c_len);
@@ -152,6 +180,17 @@ fn parseMessages(n_msgs: u8, payload: []const u8, pos: *usize, out: *ParsedReque
             4 => .raw,
             else => return error.InvalidRole,
         };
+        if (n_tc != 0 and role != .assistant) return error.UnexpectedToolCalls;
+        if (role == .tool and out.hdr.flags & FLAG_EXTENDED_MESSAGES != 0 and tool_ref == 0) return error.MissingToolReference;
+        if (tool_ref != 0) {
+            if (role != .tool or out.hdr.flags & FLAG_EXTENDED_MESSAGES == 0) return error.InvalidToolReference;
+            const asst = last_asst orelse return error.InvalidToolReference;
+            const idx = tool_ref - 1;
+            if (idx < asst.tc_start or idx >= asst.tc_start + asst.n_tool_calls) return error.InvalidToolReference;
+            const local = idx - asst.tc_start;
+            if (seen_refs[local]) return error.DuplicateToolResult;
+            seen_refs[local] = true;
+        }
         const tc_base: u16 = @intCast(out.n_tool_calls);
         try parseToolCalls(n_tc, payload, pos, out);
         out.msgs[mi] = .{
@@ -160,7 +199,12 @@ fn parseMessages(n_msgs: u8, payload: []const u8, pos: *usize, out: *ParsedReque
             .thinking = thinking,
             .tc_start = tc_base,
             .n_tool_calls = n_tc,
+            .tool_ref = tool_ref,
         };
+        if (role != .tool) {
+            last_asst = if (role == .assistant) out.msgs[mi] else null;
+            if (role == .assistant) seen_refs = @splat(false);
+        }
     }
     out.n_msgs = n_msgs;
 }
@@ -172,6 +216,7 @@ fn parseToolCalls(n_tc: u8, payload: []const u8, pos: *usize, out: *ParsedReques
         const fn_len = readU16(payload, pos);
         const np = readU16(payload, pos);
         const fn_name = try readSlice(payload, pos, fn_len);
+        if (!validName(fn_name)) return error.InvalidToolName;
         const p_base: u16 = @intCast(out.n_tool_params);
         if (out.n_tool_params + np > out.tool_params.len) return error.TooManyToolParams;
         for (0..np) |_| {
@@ -180,6 +225,7 @@ fn parseToolCalls(n_tc: u8, payload: []const u8, pos: *usize, out: *ParsedReques
             const vl = readU32(payload, pos);
             const k = try readSlice(payload, pos, kl);
             const v = try readSlice(payload, pos, vl);
+            if (!validName(k)) return error.InvalidParameterName;
             out.tool_params[out.n_tool_params] = .{ .key = k, .val = v };
             out.n_tool_params += 1;
         }
@@ -205,8 +251,9 @@ inline fn readU32(buf: []const u8, pos: *usize) u32 {
 }
 
 inline fn readSlice(buf: []const u8, pos: *usize, len: usize) ![]const u8 {
-    if (pos.* + len > buf.len) return error.TruncatedPayload;
+    if (len > buf.len - pos.*) return error.TruncatedPayload;
     const s = buf[pos.* .. pos.* + len];
+    if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
     pos.* += len;
     return s;
 }
@@ -215,9 +262,11 @@ inline fn readSlice(buf: []const u8, pos: *usize, len: usize) ![]const u8 {
 pub const Utf8StreamBuffer = struct {
     carry: [4]u8 = @splat(0),
     carry_len: u8 = 0,
+    invalid: bool = false,
 
     pub fn reset(self: *Utf8StreamBuffer) void {
         self.carry_len = 0;
+        self.invalid = false;
     }
 
     pub fn push(self: *Utf8StreamBuffer, raw: []const u8, out: *[260]u8) []const u8 {
@@ -231,34 +280,66 @@ pub const Utf8StreamBuffer = struct {
         @memcpy(out[total .. total + copy_n], raw[0..copy_n]);
         total += copy_n;
 
-        const valid_end = findCompleteUtf8End(out[0..total]);
-        const rem = total - valid_end;
-        if (rem > 0 and rem <= 4) {
-            @memcpy(self.carry[0..rem], out[valid_end..total]);
-            self.carry_len = @intCast(rem);
+        var i: usize = 0;
+        while (i < total) {
+            const width = std.unicode.utf8ByteSequenceLength(out[i]) catch {
+                self.invalid = true;
+                out[i] = '?';
+                i += 1;
+                continue;
+            };
+            if (width == 1) {
+                i += 1;
+            } else if (width > total - i) {
+                @memcpy(self.carry[0 .. total - i], out[i..total]);
+                self.carry_len = @intCast(total - i);
+                break;
+            } else if (std.unicode.utf8ValidateSlice(out[i..][0..width])) {
+                i += width;
+            } else {
+                self.invalid = true;
+                out[i] = '?';
+                i += 1;
+            }
         }
-        return out[0..valid_end];
+        return out[0..i];
     }
 };
 
-fn findCompleteUtf8End(buf: []const u8) usize {
-    if (buf.len == 0) return 0;
-    var back: usize = 1;
-    while (back <= 3 and back <= buf.len) : (back += 1) {
-        const idx = buf.len - back;
-        const b = buf[idx];
-        if (b < 0x80) return buf.len;
-        if ((b & 0xC0) != 0x80) {
-            const need: usize = if ((b & 0xE0) == 0xC0)
-                2
-            else if ((b & 0xF0) == 0xE0)
-                3
-            else if ((b & 0xF8) == 0xF0)
-                4
-            else
-                1;
-            return if (back < need) idx else buf.len;
-        }
-    }
-    return buf.len;
+test "UTF-8 stream retains all four emoji bytes across separate chunks" {
+    var decoder: Utf8StreamBuffer = .{};
+    var out: [260]u8 = undefined;
+    const emoji = "🙂";
+    for (0..3) |i| try std.testing.expectEqualSlices(u8, "", decoder.push(emoji[i..][0..1], &out));
+    try std.testing.expectEqualSlices(u8, emoji, decoder.push(emoji[3..], &out));
+    try std.testing.expectEqualSlices(u8, "?x", decoder.push(&.{ 0xA0, 'x' }, &out));
+    try std.testing.expect(decoder.invalid);
+}
+
+test "extended tool result references associate out of order and reject duplicates" {
+    const hdr: RequestHeader = .{ .magic = MAGIC, .payload_bytes = 0, .max_tokens = 0, .temp = 0, .repeat_penalty = 0, .top_k = 0, .flags = FLAG_EXTENDED_MESSAGES, .n_msgs = 0 };
+    var payload = [_]u8{
+        0,   0,   3, 0,
+        2,   2,   0, 0,
+        0,   0,   0, 0,
+        0,   0,   0, 0,
+        1,   0,   0, 0,
+        'a', 1,   0, 0,
+        0,   'b', 3, 0,
+        2,   0,   0, 0,
+        0,   0,   0, 0,
+        0,   0,   3, 0,
+        1,   0,   0, 0,
+        0,   0,   0, 0,
+        0,   0,
+    };
+    var msgs: [3]MessageView = undefined;
+    var calls: [2]ToolCallView = undefined;
+    var out = ParsedRequest{ .hdr = hdr, .msgs = &msgs, .tool_calls = &calls };
+    try ParsedRequest.parseZeroCopy(hdr, &payload, &out);
+    try std.testing.expectEqualStrings("b", out.tool_calls[out.msgs[1].tool_ref - 1].fn_name);
+    try std.testing.expectEqualStrings("a", out.tool_calls[out.msgs[2].tool_ref - 1].fn_name);
+    payload[payload.len - 10] = 2;
+    try std.testing.expectError(error.DuplicateToolResult, ParsedRequest.parseZeroCopy(hdr, &payload, &out));
+    try std.testing.expectError(error.TruncatedPayload, ParsedRequest.parseZeroCopy(hdr, payload[0 .. payload.len - 1], &out));
 }
