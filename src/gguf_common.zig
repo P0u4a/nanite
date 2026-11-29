@@ -73,6 +73,38 @@ pub inline fn hashBytes(bytes: []const u8) u64 {
     return h ^ (h >> 32);
 }
 
+/// Fast 64-bit mixer for (left_tid, right_tid) BPE merge pairs.
+pub inline fn hashPair(a: u32, b: u32) u64 {
+    var h: u64 = (@as(u64, a) << 32) | @as(u64, b);
+    h ^= h >> 30;
+    h *%= 0xbf58476d1ce4e5b9;
+    h ^= h >> 27;
+    h *%= 0x94d049bb133111eb;
+    return h ^ (h >> 31);
+}
+
+/// Compute exact byte length of a GGUF tensor given its ggml_type and shape (ne0 * ne_rows).
+pub fn ggmlTensorBytes(ggml_type: u32, ne0: u64, ne_rows: u64) !u64 {
+    const block: u64, const size: u64 = switch (ggml_type) {
+        0 => .{ 1, 4 }, // F32
+        1 => .{ 1, 2 }, // F16
+        2 => .{ 32, 18 }, // Q4_0
+        3 => .{ 32, 20 }, // Q4_1
+        8 => .{ 32, 34 }, // Q8_0
+        14 => .{ 256, 210 }, // Q6_K
+        30 => .{ 1, 2 }, // BF16
+        34 => .{ 256, 54 }, // TQ1_0
+        35 => .{ 256, 66 }, // TQ2_0
+        42 => .{ 64, 18 }, // Q2_0
+        142 => .{ 128, 34 }, // PQ2_0 (Prism ternary 2-bit g128)
+        143 => .{ 128, 28 }, // PTQ1_0 (Prism ternary base-3 g128)
+        else => return error.UnsupportedTensorType,
+    };
+    if (ne0 == 0 or ne_rows == 0 or ne0 % block != 0) return error.InvalidTensorShape;
+    const n_blocks = std.math.mul(u64, ne0 / block, ne_rows) catch return error.InvalidTensorShape;
+    return std.math.mul(u64, n_blocks, size) catch return error.InvalidTensorShape;
+}
+
 /// Walk from a stride-aligned GGUF token table anchor to read token `tid`'s raw bytes.
 pub inline fn readAnchoredToken(
     gguf_buf: []const u8,

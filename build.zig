@@ -144,4 +144,87 @@ pub fn build(b: *std.Build) void {
     });
     codec_test_mod.addImport("wire", wire);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = codec_test_mod })).step);
+
+    // WebGPU / WASM control-plane target (Ternary Bonsai 2.5 / Qwen3.5)
+    const wasm_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+    });
+    const wasm_gguf_common = b.createModule(.{
+        .root_source_file = b.path("src/gguf_common.zig"),
+        .target = wasm_target,
+        .optimize = optimize,
+    });
+    const wasm_wire = b.createModule(.{
+        .root_source_file = b.path("src/wire.zig"),
+        .target = wasm_target,
+        .optimize = optimize,
+    });
+    const wasm_prefix = b.createModule(.{
+        .root_source_file = b.path("src/prefix.zig"),
+        .target = wasm_target,
+        .optimize = optimize,
+    });
+    const wasm_bonsai = b.createModule(.{
+        .root_source_file = b.path("src/arch/bonsai/arch.zig"),
+        .target = wasm_target,
+        .optimize = optimize,
+    });
+    wasm_bonsai.addImport("gguf_common", wasm_gguf_common);
+    wasm_bonsai.addImport("wire", wasm_wire);
+
+    const wasm_root = b.createModule(.{
+        .root_source_file = b.path("src/wasm/main.zig"),
+        .target = wasm_target,
+        .optimize = optimize,
+        .single_threaded = true,
+        .strip = optimize != .debug,
+    });
+    wasm_root.addImport("bonsai", wasm_bonsai);
+    wasm_root.addImport("prefix", wasm_prefix);
+    wasm_root.addImport("wire", wasm_wire);
+
+    const wasm_exe = b.addExecutable(.{
+        .name = "nanite_bonsai",
+        .root_module = wasm_root,
+    });
+    wasm_exe.entry = .disabled;
+    wasm_exe.rdynamic = true;
+    wasm_exe.initial_memory = 32 * 1024 * 1024;
+    wasm_exe.max_memory = 256 * 1024 * 1024;
+    wasm_exe.stack_size = 1 * 1024 * 1024;
+
+    const install_wasm = b.addInstallArtifact(wasm_exe, .{
+        .dest_dir = .{ .override = .{ .custom = "wasm" } },
+    });
+    const wasm_step = b.step("wasm", "Build Nanite WebGPU/WASM control-plane binary (zig-out/wasm/nanite_bonsai.wasm)");
+    wasm_step.dependOn(&install_wasm.step);
+
+    // Host unit tests for bonsai protocol & wasm ABI helpers
+    const bonsai_proto_test = b.createModule(.{
+        .root_source_file = b.path("src/arch/bonsai/protocol.zig"),
+        .target = target,
+        .optimize = .debug,
+    });
+    bonsai_proto_test.addImport("wire", wire);
+    bonsai_proto_test.addImport("gguf_common", gguf_common);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = bonsai_proto_test })).step);
+
+    const bonsai_host_arch = b.createModule(.{
+        .root_source_file = b.path("src/arch/bonsai/arch.zig"),
+        .target = target,
+        .optimize = .debug,
+    });
+    bonsai_host_arch.addImport("gguf_common", gguf_common);
+    bonsai_host_arch.addImport("wire", wire);
+
+    const wasm_host_test = b.createModule(.{
+        .root_source_file = b.path("src/wasm/main.zig"),
+        .target = target,
+        .optimize = .debug,
+    });
+    wasm_host_test.addImport("bonsai", bonsai_host_arch);
+    wasm_host_test.addImport("prefix", prefix);
+    wasm_host_test.addImport("wire", wire);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = wasm_host_test })).step);
 }
