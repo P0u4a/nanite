@@ -5,7 +5,6 @@ const tok_mod = arch.tokenizer;
 const proto = arch.protocol;
 const prefix_mod = @import("prefix");
 
-// Static zero-allocator Nanite WASM slab (lives in .bss -> compact ~154 KiB .wasm binary).
 const HEADER_BUF_CAP: usize = 16 * 1024 * 1024;
 const TEXT_IO_CAP: usize = 512 * 1024;
 const TOK_IO_CAP: usize = 131072;

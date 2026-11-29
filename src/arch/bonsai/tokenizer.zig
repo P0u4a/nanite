@@ -2,7 +2,6 @@ const std = @import("std");
 const common = @import("gguf_common");
 const bonsai = @import("gguf.zig");
 
-// Exact Ternary-Bonsai-2.5-27B (Qwen3.5/3.8) special token IDs from GGUF
 pub const TOK_EOS_TEXT: u32 = 248044; // <|endoftext|>
 pub const TOK_IM_START: u32 = 248045; // <|im_start|>
 pub const TOK_IM_END: u32 = 248046; // <|im_end|>
@@ -15,9 +14,9 @@ pub const TOK_THINK_CLOSE: u32 = 248069; // </think>
 
 const N_VOCAB_NORMAL: usize = 248044;
 const ANCHOR_STRIDE: usize = 64;
-const N_ANCHORS: usize = (bonsai.N_VOCAB_MAX + ANCHOR_STRIDE - 1) / ANCHOR_STRIDE; // 3,880 anchors
-const HASH_SLOTS: usize = 524288; // 2^19 * 4B = 2.0 MiB (47% load, 14-bit tag)
-const MERGE_SLOTS: usize = 524288; // 2^19 slots for 247,587 BPE merges
+const N_ANCHORS: usize = (bonsai.N_VOCAB_MAX + ANCHOR_STRIDE - 1) / ANCHOR_STRIDE;
+const HASH_SLOTS: usize = 524288;
+const MERGE_SLOTS: usize = 524288;
 const EMPTY_ID: u32 = 0x3FFFF;
 const EMPTY_MERGE: u32 = 0xFFFFFFFF;
 

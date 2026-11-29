@@ -2,8 +2,6 @@ const std = @import("std");
 const wire = @import("wire");
 const tok_mod = @import("tokenizer.zig");
 
-/// Streaming Zero-Allocation Bonsai 2.5 (Qwen3.5/3.8) <think> & <tool_call> parser.
-/// Uses Nanite's shared `wire.FrameKind`, `wire.validName`, and `wire.Utf8StreamBuffer`.
 pub const StreamParser = struct {
     const State = enum(u8) {
         think,
@@ -35,7 +33,6 @@ pub const StreamParser = struct {
         return tid == tok_mod.TOK_IM_END or tid == tok_mod.TOK_EOS_TEXT;
     }
 
-    /// Appends emitted NNT1 frames into `frame_out` as `[kind:u8, pad:u8, len:u16 LE, payload[len]]`.
     pub fn feedToken(
         self: *StreamParser,
         tok: *const tok_mod.Tokenizer,
@@ -196,7 +193,7 @@ pub const StreamParser = struct {
     fn emitFrame(out: []u8, out_len: *usize, kind: wire.FrameKind, payload: []const u8) void {
         if (out_len.* + 4 + payload.len > out.len) return;
         const p = out_len.*;
-        out[p] = @intFromEnum(kind);
+        out[p] = @backingInt(kind);
         out[p + 1] = 0;
         std.mem.writeInt(u16, out[p + 2 ..][0..2], @intCast(payload.len), .little);
         if (payload.len > 0) {
@@ -212,7 +209,7 @@ test "Bonsai StreamParser handles think and tool_call XML across chunk splits" {
     var flen: usize = 0;
 
     parser.feedBytes("thinking step", &out, &flen);
-    try std.testing.expectEqual(@intFromEnum(wire.FrameKind.think_delta), out[0]);
+    try std.testing.expectEqual(@backingInt(wire.FrameKind.think_delta), out[0]);
 
     var dummy_tok: tok_mod.Tokenizer = .{};
     _ = parser.feedToken(&dummy_tok, tok_mod.TOK_THINK_CLOSE, &out, &flen);

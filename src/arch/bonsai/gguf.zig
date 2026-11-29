@@ -3,7 +3,7 @@ const common = @import("gguf_common");
 
 pub const MAX_LAYERS: usize = 64;
 pub const N_VOCAB_MAX: usize = 248320;
-pub const MAX_SIGN_VALUES: usize = 32768; // 5120 + 6144 + 17408 = 28672
+pub const MAX_SIGN_VALUES: usize = 32768;
 
 pub const LAYER_GDN: u32 = 0;
 pub const LAYER_FULL_ATTN: u32 = 1;
