@@ -71,6 +71,37 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(exe);
 
+    const http_server = b.createModule(.{
+        .root_source_file = b.path("src/http_server.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const nnt1_client = b.createModule(.{
+        .root_source_file = b.path("src/nnt1_client.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    nnt1_client.addImport("wire", wire);
+    nnt1_client.addImport("http_server", http_server);
+
+    const bridge_exe = b.addExecutable(.{
+        .name = "nanite-openai",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/openai/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .strip = optimize != .debug,
+            .unwind_tables = if (optimize == .debug) .sync else .none,
+        }),
+    });
+    bridge_exe.root_module.addImport("wire", wire);
+    bridge_exe.root_module.addImport("http_server", http_server);
+    bridge_exe.root_module.addImport("nnt1_client", nnt1_client);
+    b.installArtifact(bridge_exe);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
@@ -105,4 +136,12 @@ pub fn build(b: *std.Build) void {
     kv_pool_mod.addImport("gguf_common", gguf_common);
     kv_pool_mod.addImport("metal4_common", metal4_common);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = kv_pool_mod })).step);
+
+    const codec_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/openai/codec.zig"),
+        .target = target,
+        .optimize = .debug,
+    });
+    codec_test_mod.addImport("wire", wire);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = codec_test_mod })).step);
 }
