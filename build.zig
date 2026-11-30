@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const Arch = enum { gemma4, lfm3 };
+pub const Arch = enum { gemma4, lfm3, bonsai };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -35,6 +35,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path(switch (arch) {
             .gemma4 => "src/arch/gemma4/arch.zig",
             .lfm3 => "src/arch/lfm3/arch.zig",
+            .bonsai => "src/arch/bonsai/arch.zig",
         }),
         .target = target,
         .optimize = optimize,
@@ -214,9 +215,12 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/arch/bonsai/arch.zig"),
         .target = target,
         .optimize = .debug,
+        .link_libc = true,
     });
     bonsai_host_arch.addImport("gguf_common", gguf_common);
     bonsai_host_arch.addImport("wire", wire);
+    bonsai_host_arch.addImport("prefix", prefix);
+    bonsai_host_arch.addImport("metal4_common", metal4_common);
 
     const wasm_host_test = b.createModule(.{
         .root_source_file = b.path("src/wasm/main.zig"),

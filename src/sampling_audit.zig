@@ -86,3 +86,119 @@ fn dot(comptime dim: usize, row: [*]const u8, x: *const [dim]f32) f32 {
     }
     return acc;
 }
+
+/// Independent brute-force PQ2_0 / PTQ1_0 / Q2_0 CPU reference for Ternary-Bonsai diagnostics.
+pub fn compareTernary(
+    comptime dim: usize,
+    weights: [*]const u8,
+    ggml_type: u32,
+    vocab: usize,
+    sx: *const [dim]f16,
+    candidates: []const Pair,
+    k: usize,
+    selected: u32,
+    penalty: f32,
+    recent: []const u32,
+) Result {
+    var gpu: [64]Pair = @splat(.{ .val = -1e30, .id = 0 });
+    var cpu: [64]Pair = @splat(.{ .val = -1e30, .id = 0 });
+    for (candidates) |p| insert(&gpu, k, p);
+    var x: [dim]f32 = undefined;
+    for (sx, &x) |a, *b| b.* = @floatCast(a);
+
+    const row_bytes: usize = switch (ggml_type) {
+        142 => (dim / 128) * 34, // PQ2_0
+        143 => (dim / 128) * 28, // PTQ1_0
+        42 => (dim / 64) * 18, // Q2_0
+        else => unreachable,
+    };
+
+    for (0..vocab) |vid| {
+        const row = weights + vid * row_bytes;
+        var acc: f32 = switch (ggml_type) {
+            142 => dotQ2(dim, 128, row, &x),
+            42 => dotQ2(dim, 64, row, &x),
+            143 => dotPtq1(dim, row, &x),
+            else => unreachable,
+        };
+        if (penalty != 1.0 and std.mem.indexOfScalar(u32, recent, @intCast(vid)) != null) {
+            acc = if (acc > 0) acc / penalty else acc * penalty;
+        }
+        insert(&cpu, k, .{ .val = acc, .id = @intCast(vid) });
+    }
+
+    var result: Result = .{ .matched = 0, .shadowed_in_old = 0, .sampled_in_topk = false, .max_logit_diff = 0 };
+    for (cpu[0..k], 0..) |p, i| {
+        if (p.id == selected) result.sampled_in_topk = true;
+        for (gpu[0..k]) |g| {
+            if (p.id != g.id) continue;
+            result.matched += 1;
+            result.max_logit_diff = @max(result.max_logit_diff, @abs(p.val - g.val));
+            break;
+        }
+        for (cpu[0..i]) |earlier| {
+            if ((p.id >> 2) & 1023 != (earlier.id >> 2) & 1023) continue;
+            result.shadowed_in_old += 1;
+            break;
+        }
+    }
+    return result;
+}
+
+fn dotQ2(comptime dim: usize, comptime blk_k: usize, row: [*]const u8, x: *const [dim]f32) f32 {
+    const blk_bytes = 2 + blk_k / 4;
+    var acc: f32 = 0;
+    for (0..dim / blk_k) |b| {
+        const blk = row + b * blk_bytes;
+        const d_bits = std.mem.readInt(u16, blk[0..2], .little);
+        const d: f32 = @floatCast(@as(f16, @bitCast(d_bits)));
+        var sum: f32 = 0;
+        for (0..blk_k / 4) |bi| {
+            const byte = blk[2 + bi];
+            const base = b * blk_k + bi * 4;
+            sum += @as(f32, @floatFromInt(@as(i32, byte & 3) - 1)) * x[base + 0];
+            sum += @as(f32, @floatFromInt(@as(i32, (byte >> 2) & 3) - 1)) * x[base + 1];
+            sum += @as(f32, @floatFromInt(@as(i32, (byte >> 4) & 3) - 1)) * x[base + 2];
+            sum += @as(f32, @floatFromInt(@as(i32, (byte >> 6) & 3) - 1)) * x[base + 3];
+        }
+        acc += d * sum;
+    }
+    return acc;
+}
+
+fn dotPtq1(comptime dim: usize, row: [*]const u8, x: *const [dim]f32) f32 {
+    var acc: f32 = 0;
+    for (0..dim / 128) |b| {
+        const blk = row + b * 28;
+        const d_bits = std.mem.readInt(u16, blk[26..28], .little);
+        const d: f32 = @floatCast(@as(f16, @bitCast(d_bits)));
+        const base = b * 128;
+        var sum: f32 = 0;
+        for (0..16) |m| {
+            var bv: u32 = blk[m];
+            for (0..5) |n| {
+                const q = bv * 3;
+                sum += @as(f32, @floatFromInt(@as(i32, @intCast(q >> 8)) - 1)) * x[base + n * 16 + m];
+                bv = q & 255;
+            }
+        }
+        for (0..8) |m| {
+            var bv: u32 = blk[16 + m];
+            for (0..5) |n| {
+                const q = bv * 3;
+                sum += @as(f32, @floatFromInt(@as(i32, @intCast(q >> 8)) - 1)) * x[base + 80 + n * 8 + m];
+                bv = q & 255;
+            }
+        }
+        for (0..2) |h| {
+            var bv: u32 = blk[24 + h];
+            for (0..4) |n| {
+                const q = bv * 3;
+                sum += @as(f32, @floatFromInt(@as(i32, @intCast(q >> 8)) - 1)) * x[base + 120 + n * 2 + h];
+                bv = q & 255;
+            }
+        }
+        acc += d * sum;
+    }
+    return acc;
+}

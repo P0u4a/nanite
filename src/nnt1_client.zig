@@ -19,6 +19,7 @@ pub const Info = struct {
         return switch (self.wire_arch) {
             1 => "gemma4-e4b",
             2 => "lfm3-1.7b",
+            3 => "bonsai-2.5-27b",
             else => std.fmt.bufPrint(buf, "nanite-arch-{d}", .{self.wire_arch}) catch "nanite",
         };
     }
@@ -27,6 +28,7 @@ pub const Info = struct {
         return switch (self.wire_arch) {
             1 => .{ .temp = 0.7, .top_k = 64, .repeat_penalty = 1.0 },
             2 => .{ .temp = 0.1, .top_k = 50, .repeat_penalty = 1.1 },
+            3 => .{ .temp = 1.0, .top_k = 20, .repeat_penalty = 1.0 },
             else => .{ .temp = 0.3, .top_k = 40, .repeat_penalty = 1.05 },
         };
     }

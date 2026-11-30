@@ -1,6 +1,9 @@
 const std = @import("std");
 const common = @import("gguf_common");
 const bonsai = @import("gguf.zig");
+const wire = @import("wire");
+
+pub const Utf8StreamBuffer = wire.Utf8StreamBuffer;
 
 pub const TOK_EOS_TEXT: u32 = 248044; // <|endoftext|>
 pub const TOK_IM_START: u32 = 248045; // <|im_start|>
@@ -15,10 +18,13 @@ pub const TOK_THINK_CLOSE: u32 = 248069; // </think>
 const N_VOCAB_NORMAL: usize = 248044;
 const ANCHOR_STRIDE: usize = 64;
 const N_ANCHORS: usize = (bonsai.N_VOCAB_MAX + ANCHOR_STRIDE - 1) / ANCHOR_STRIDE;
-const HASH_SLOTS: usize = 524288;
-const MERGE_SLOTS: usize = 524288;
+const HASH_SLOTS: usize = 262144;
 const EMPTY_ID: u32 = 0x3FFFF;
-const EMPTY_MERGE: u32 = 0xFFFFFFFF;
+
+comptime {
+    if ((HASH_SLOTS & (HASH_SLOTS - 1)) != 0) @compileError("HASH_SLOTS must be power of two");
+    if (HASH_SLOTS <= N_VOCAB_NORMAL) @compileError("HASH_SLOTS must exceed normal vocab size");
+}
 
 const SpecialEntry = struct {
     text: []const u8,
@@ -37,31 +43,32 @@ pub const SPECIAL_TOKENS = [_]SpecialEntry{
     .{ .text = "</think>", .id = TOK_THINK_CLOSE },
 };
 
-/// Nanite Zero-Copy 248K Qwen3.5/Bonsai BPE Tokenizer.
 pub const Tokenizer = struct {
     gguf_buf: []const u8 = &.{},
     n_tokens: u32 = 0,
     cp_to_byte: [324]u8 = @splat(0),
     byte_to_tok: [256]u32 = @splat(EMPTY_ID),
     anchor_off: [N_ANCHORS]u32 = @splat(0),
-    hash_slots: [HASH_SLOTS]u32 = @splat(EMPTY_ID),
-    merge_keys: [MERGE_SLOTS]u64 = @splat(0xFFFFFFFFFFFFFFFF),
-    merge_ranks: [MERGE_SLOTS]u32 = @splat(EMPTY_MERGE),
-    has_merges: bool = false,
+    hash_pairs: [HASH_SLOTS / 2][5]u8 = @splat(.{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF }),
 
-    pub fn initInPlace(self: *Tokenizer, gguf_buf: []const u8, hdr: *const bonsai.ParsedHeader) void {
+    pub fn initInPlace(self: *Tokenizer, model: *const bonsai.MappedModel) void {
+        self.initFromSlice(model.mmap_ptr[0..model.file_size], model.tokens_kv_off, model.n_tokens);
+    }
+
+    pub fn initInPlaceHeader(self: *Tokenizer, gguf_buf: []const u8, hdr: *const bonsai.ParsedHeader) void {
+        self.initFromSlice(gguf_buf, hdr.tokens_kv_off, hdr.n_tokens);
+    }
+
+    fn initFromSlice(self: *Tokenizer, gguf_buf: []const u8, tokens_kv_off: usize, n_tokens: u32) void {
         self.gguf_buf = gguf_buf;
-        self.n_tokens = hdr.n_tokens;
+        self.n_tokens = n_tokens;
         self.buildGpt2ByteMap();
         for (&self.byte_to_tok) |*slot| slot.* = EMPTY_ID;
-        for (&self.hash_slots) |*slot| slot.* = EMPTY_ID;
-        for (&self.merge_keys) |*k| k.* = 0xFFFFFFFFFFFFFFFF;
-        for (&self.merge_ranks) |*r| r.* = EMPTY_MERGE;
-        self.has_merges = hdr.n_merges > 0;
+        @memset(std.mem.asBytes(&self.hash_pairs), 0xFF); // unpacked tid == EMPTY_ID
 
-        var pos: usize = hdr.tokens_kv_off;
+        var pos: usize = tokens_kv_off;
         var decoded_tmp: [256]u8 = undefined;
-        const limit: usize = @min(@as(usize, hdr.n_tokens), bonsai.N_VOCAB_MAX);
+        const limit: usize = @min(@as(usize, n_tokens), bonsai.N_VOCAB_MAX);
 
         for (0..limit) |tid_usize| {
             if ((tid_usize & (ANCHOR_STRIDE - 1)) == 0) {
@@ -76,23 +83,6 @@ pub const Tokenizer = struct {
                     self.byte_to_tok[dec_bytes[0]] = tid;
                 }
                 self.insertSlot(dec_bytes, tid);
-            }
-        }
-
-        if (hdr.n_merges > 0 and hdr.merges_kv_off > 0) {
-            var mpos: usize = hdr.merges_kv_off;
-            var left_buf: [256]u8 = undefined;
-            var right_buf: [256]u8 = undefined;
-            for (0..hdr.n_merges) |rank_usize| {
-                const merge_str = common.readGgufStr(self.gguf_buf, &mpos);
-                const sp = std.mem.indexOfScalar(u8, merge_str, ' ') orelse continue;
-                const left_raw = merge_str[0..sp];
-                const right_raw = merge_str[sp + 1 ..];
-                const l_len = self.decodeGpt2Str(left_raw, &left_buf);
-                const r_len = self.decodeGpt2Str(right_raw, &right_buf);
-                const l_id = self.lookupBytes(left_buf[0..l_len]) orelse continue;
-                const r_id = self.lookupBytes(right_buf[0..r_len]) orelse continue;
-                self.insertMerge(l_id, r_id, @intCast(rank_usize));
             }
         }
     }
@@ -125,57 +115,44 @@ pub const Tokenizer = struct {
         }
     }
 
-    inline fn packSlot(tid: u32, tag14: u16) u32 {
-        return (tid & 0x3FFFF) | (@as(u32, tag14 & 0x3FFF) << 18);
+    inline fn getSlot(self: *const Tokenizer, idx: usize) struct { tid: u32, tag2: u8 } {
+        const p = &self.hash_pairs[idx >> 1];
+        if ((idx & 1) == 0) {
+            const v: u32 = @as(u32, p[0]) | (@as(u32, p[1]) << 8) | ((@as(u32, p[2]) & 0x0F) << 16);
+            return .{ .tid = v & 0x3FFFF, .tag2 = @intCast((v >> 18) & 0x3) };
+        } else {
+            const v: u32 = (@as(u32, p[2]) >> 4) | (@as(u32, p[3]) << 4) | (@as(u32, p[4]) << 12);
+            return .{ .tid = v & 0x3FFFF, .tag2 = @intCast((v >> 18) & 0x3) };
+        }
     }
 
-    inline fn unpackTid(slot: u32) u32 {
-        return slot & 0x3FFFF;
-    }
-
-    inline fn unpackTag(slot: u32) u16 {
-        return @intCast((slot >> 18) & 0x3FFF);
+    inline fn setSlot(self: *Tokenizer, idx: usize, tid: u32, tag2: u8) void {
+        const v: u32 = (tid & 0x3FFFF) | (@as(u32, tag2 & 0x3) << 18);
+        const p = &self.hash_pairs[idx >> 1];
+        if ((idx & 1) == 0) {
+            p[0] = @intCast(v & 0xFF);
+            p[1] = @intCast((v >> 8) & 0xFF);
+            p[2] = (p[2] & 0xF0) | @as(u8, @intCast((v >> 16) & 0x0F));
+        } else {
+            p[2] = (p[2] & 0x0F) | @as(u8, @intCast((v & 0x0F) << 4));
+            p[3] = @intCast((v >> 4) & 0xFF);
+            p[4] = @intCast((v >> 12) & 0xFF);
+        }
     }
 
     fn insertSlot(self: *Tokenizer, dec_bytes: []const u8, tid: u32) void {
         const h = common.hashBytes(dec_bytes);
-        const tag14: u16 = @intCast((h >> 50) & 0x3FFF);
+        const tag2: u8 = @intCast((h >> 62) & 0x3);
         var idx: usize = @intCast(h & (HASH_SLOTS - 1));
         for (0..HASH_SLOTS) |_| {
-            const cur = self.hash_slots[idx];
-            if (unpackTid(cur) == EMPTY_ID) {
-                self.hash_slots[idx] = packSlot(tid, tag14);
+            const cur = self.getSlot(idx);
+            if (cur.tid == EMPTY_ID) {
+                self.setSlot(idx, tid, tag2);
                 return;
             }
             idx = (idx + 1) & (HASH_SLOTS - 1);
         }
-    }
-
-    fn insertMerge(self: *Tokenizer, left: u32, right: u32, rank: u32) void {
-        const key: u64 = (@as(u64, left) << 20) | @as(u64, right);
-        var idx: usize = @intCast(common.hashPair(left, right) & (MERGE_SLOTS - 1));
-        for (0..MERGE_SLOTS) |_| {
-            const cur = self.merge_keys[idx];
-            if (cur == 0xFFFFFFFFFFFFFFFF) {
-                self.merge_keys[idx] = key;
-                self.merge_ranks[idx] = rank;
-                return;
-            }
-            if (cur == key) return;
-            idx = (idx + 1) & (MERGE_SLOTS - 1);
-        }
-    }
-
-    fn lookupMergeRank(self: *const Tokenizer, left: u32, right: u32) u32 {
-        const key: u64 = (@as(u64, left) << 20) | @as(u64, right);
-        var idx: usize = @intCast(common.hashPair(left, right) & (MERGE_SLOTS - 1));
-        for (0..MERGE_SLOTS) |_| {
-            const cur = self.merge_keys[idx];
-            if (cur == 0xFFFFFFFFFFFFFFFF) return EMPTY_MERGE;
-            if (cur == key) return self.merge_ranks[idx];
-            idx = (idx + 1) & (MERGE_SLOTS - 1);
-        }
-        return EMPTY_MERGE;
+        @panic("bonsai tokenizer hash table full");
     }
 
     pub fn lookupBytes(self: *const Tokenizer, bytes: []const u8) ?u32 {
@@ -187,15 +164,14 @@ pub const Tokenizer = struct {
         if (bytes.len > 256) return null;
 
         const h = common.hashBytes(bytes);
-        const tag14: u16 = @intCast((h >> 50) & 0x3FFF);
+        const tag2: u8 = @intCast((h >> 62) & 0x3);
         var idx: usize = @intCast(h & (HASH_SLOTS - 1));
 
         for (0..HASH_SLOTS) |_| {
-            const cur = self.hash_slots[idx];
-            const tid = unpackTid(cur);
-            if (tid == EMPTY_ID) return null;
-            if (unpackTag(cur) == tag14) {
-                if (self.tokenMatchesBytes(tid, bytes)) return tid;
+            const cur = self.getSlot(idx);
+            if (cur.tid == EMPTY_ID) return null;
+            if (cur.tag2 == tag2) {
+                if (self.tokenMatchesBytes(cur.tid, bytes)) return cur.tid;
             }
             idx = (idx + 1) & (HASH_SLOTS - 1);
         }
@@ -312,6 +288,13 @@ pub const Tokenizer = struct {
             out_len.* += 1;
             return;
         }
+        // Fast path: whole pre-token is already in vocabulary
+        if (self.lookupBytes(piece)) |whole_id| {
+            if (out_len.* >= out.len) return error.PromptTooLong;
+            out[out_len.*] = whole_id;
+            out_len.* += 1;
+            return;
+        }
         if (piece.len > 128) {
             var off: usize = 0;
             while (off < piece.len) {
@@ -342,8 +325,7 @@ pub const Tokenizer = struct {
         }
 
         for (0..n) |_| {
-            var best_rank: u32 = EMPTY_MERGE;
-            var best_id: u32 = EMPTY_ID;
+            var best_rank: u32 = EMPTY_ID;
             var best_pos: u16 = NONE;
 
             var cur: u16 = 0;
@@ -351,25 +333,11 @@ pub const Tokenizer = struct {
                 if (cur == NONE) break;
                 const nxt = next_idx[cur];
                 if (nxt == NONE) break;
-
-                if (self.has_merges) {
-                    const rank = self.lookupMergeRank(ids[cur], ids[nxt]);
-                    if (rank < best_rank) {
-                        const merged_slice = piece[starts[cur]..ends[nxt]];
-                        if (self.lookupBytes(merged_slice)) |cand_id| {
-                            best_rank = rank;
-                            best_id = cand_id;
-                            best_pos = cur;
-                        }
-                    }
-                } else {
-                    const merged_slice = piece[starts[cur]..ends[nxt]];
-                    if (self.lookupBytes(merged_slice)) |cand_id| {
-                        if (cand_id < best_rank) {
-                            best_rank = cand_id;
-                            best_id = cand_id;
-                            best_pos = cur;
-                        }
+                const merged_slice = piece[starts[cur]..ends[nxt]];
+                if (self.lookupBytes(merged_slice)) |cand_id| {
+                    if (cand_id < best_rank) {
+                        best_rank = cand_id;
+                        best_pos = cur;
                     }
                 }
                 cur = nxt;
@@ -378,7 +346,7 @@ pub const Tokenizer = struct {
             if (best_pos == NONE) break;
             const victim = next_idx[best_pos];
             ends[best_pos] = ends[victim];
-            ids[best_pos] = best_id;
+            ids[best_pos] = best_rank;
             next_idx[best_pos] = next_idx[victim];
         }
 

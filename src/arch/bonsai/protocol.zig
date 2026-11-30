@@ -1,7 +1,224 @@
 const std = @import("std");
 const wire = @import("wire");
 const tok_mod = @import("tokenizer.zig");
+const Tokenizer = tok_mod.Tokenizer;
 
+pub const MAGIC = wire.MAGIC;
+pub const FLAG_ENABLE_THINKING = wire.FLAG_ENABLE_THINKING;
+pub const FLAG_PRESERVE_THINKING = wire.FLAG_PRESERVE_THINKING;
+pub const FLAG_RESET_CACHE = wire.FLAG_RESET_CACHE;
+pub const Role = wire.Role;
+pub const RequestHeader = wire.RequestHeader;
+pub const FrameKind = wire.FrameKind;
+pub const DoneStats = wire.DoneStats;
+pub const ToolSpec = wire.ToolSpec;
+pub const ToolParamView = wire.ToolParamView;
+pub const ToolCallView = wire.ToolCallView;
+pub const MessageView = wire.MessageView;
+pub const ParsedRequest = wire.ParsedRequest;
+pub const TemplateMarks = wire.TemplateMarks;
+pub const EmitFn = wire.EmitFn;
+
+// ============================================================================
+// Native Ternary-Bonsai-2.5 (Qwen3.5/3.8) Chat Template Renderer
+// Matches the GGUF Jinja template token-for-token (medium reasoning effort).
+// ============================================================================
+
+const TOOL_HEADER = "# Tools\n\nYou have access to the following functions:\n\n<tools>";
+const TOOL_FOOTER =
+    "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n" ++
+    "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n" ++
+    "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n" ++
+    "</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n" ++
+    "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n" ++
+    "- Required parameters MUST be specified\n" ++
+    "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n" ++
+    "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n" ++
+    "</IMPORTANT>";
+
+pub fn renderChatTokens(
+    tok: *const Tokenizer,
+    req: *const ParsedRequest,
+    out: []u32,
+    marks: *TemplateMarks,
+) !usize {
+    var len: usize = 0;
+    marks.* = .{};
+
+    if (req.n_msgs == 1 and req.msgs[0].role == .raw) {
+        try tok.encode(req.msgs[0].content, true, out, &len);
+        return len;
+    }
+
+    const enable_thinking = (req.hdr.flags & FLAG_ENABLE_THINKING) != 0;
+    const preserve_thinking = (req.hdr.flags & FLAG_PRESERVE_THINKING) != 0;
+
+    var msg_start: usize = 0;
+    const has_sys_msg = (req.n_msgs > 0 and req.msgs[0].role == .system);
+    const sys_text = std.mem.trim(u8, if (has_sys_msg) req.msgs[0].content else "", " \t\r\n");
+    if (has_sys_msg) msg_start = 1;
+
+    if (req.n_tools > 0) {
+        try pushTok(out, &len, tok_mod.TOK_IM_START);
+        try tok.encode("system\n", false, out, &len);
+        try tok.encode(TOOL_HEADER, false, out, &len);
+        for (0..req.n_tools) |ti| {
+            const t = req.tools[ti];
+            try tok.encode("\n{\"type\": \"function\", \"function\": {\"name\": \"", false, out, &len);
+            try encodeJsonText(tok, t.name, out, &len);
+            if (t.description.len > 0) {
+                try tok.encode("\", \"description\": \"", false, out, &len);
+                try encodeJsonText(tok, t.description, out, &len);
+            }
+            try tok.encode("\", \"parameters\": ", false, out, &len);
+            try tok.encode(if (t.params_schema_json.len > 0) t.params_schema_json else "{\"type\": \"object\", \"properties\": {}}", false, out, &len);
+            try tok.encode("}}", false, out, &len);
+        }
+        try tok.encode(TOOL_FOOTER, true, out, &len);
+        if (sys_text.len > 0) {
+            try tok.encode("\n\n", false, out, &len);
+            try tok.encode(sys_text, false, out, &len);
+        }
+        try pushTok(out, &len, tok_mod.TOK_IM_END);
+        try tok.encode("\n", false, out, &len);
+        marks.system_end_pos = @intCast(len);
+    } else if (sys_text.len > 0) {
+        try pushTok(out, &len, tok_mod.TOK_IM_START);
+        try tok.encode("system\n", false, out, &len);
+        try tok.encode(sys_text, false, out, &len);
+        try pushTok(out, &len, tok_mod.TOK_IM_END);
+        try tok.encode("\n", false, out, &len);
+        marks.system_end_pos = @intCast(len);
+    }
+
+    var last_user_idx: isize = -1;
+    for (msg_start..req.n_msgs) |mi| {
+        if (req.msgs[mi].role == .user) last_user_idx = @intCast(mi);
+    }
+
+    var mi: usize = msg_start;
+    while (mi < req.n_msgs) : (mi += 1) {
+        const m = req.msgs[mi];
+        switch (m.role) {
+            .user => {
+                try pushTok(out, &len, tok_mod.TOK_IM_START);
+                try tok.encode("user\n", false, out, &len);
+                try tok.encode(std.mem.trim(u8, m.content, " \t\r\n"), false, out, &len);
+                try pushTok(out, &len, tok_mod.TOK_IM_END);
+                try tok.encode("\n", false, out, &len);
+            },
+            .system => {
+                try pushTok(out, &len, tok_mod.TOK_IM_START);
+                try tok.encode("system\n", false, out, &len);
+                try tok.encode(std.mem.trim(u8, m.content, " \t\r\n"), false, out, &len);
+                try pushTok(out, &len, tok_mod.TOK_IM_END);
+                try tok.encode("\n", false, out, &len);
+            },
+            .tool => {
+                // Qwen3.5 wraps consecutive tool responses inside a single <|im_start|>user block.
+                try pushTok(out, &len, tok_mod.TOK_IM_START);
+                try tok.encode("user", false, out, &len);
+                while (mi < req.n_msgs and req.msgs[mi].role == .tool) : (mi += 1) {
+                    try tok.encode("\n", false, out, &len);
+                    try pushTok(out, &len, tok_mod.TOK_TOOL_RESP_OPEN);
+                    try tok.encode("\n", false, out, &len);
+                    try tok.encode(std.mem.trim(u8, req.msgs[mi].content, " \t\r\n"), false, out, &len);
+                    try tok.encode("\n", false, out, &len);
+                    try pushTok(out, &len, tok_mod.TOK_TOOL_RESP_CLOSE);
+                }
+                try pushTok(out, &len, tok_mod.TOK_IM_END);
+                try tok.encode("\n", false, out, &len);
+                mi -= 1;
+            },
+            .assistant => {
+                const content = std.mem.trim(u8, m.content, " \t\r\n");
+                const thinking = std.mem.trim(u8, m.thinking, " \t\r\n");
+                const keep_thinking = preserve_thinking or (@as(isize, @intCast(mi)) > last_user_idx);
+
+                try pushTok(out, &len, tok_mod.TOK_IM_START);
+                try tok.encode("assistant\n", false, out, &len);
+                if (keep_thinking) {
+                    try pushTok(out, &len, tok_mod.TOK_THINK_OPEN);
+                    try tok.encode("\n", false, out, &len);
+                    if (thinking.len > 0) try tok.encode(thinking, false, out, &len);
+                    try tok.encode("\n", false, out, &len);
+                    try pushTok(out, &len, tok_mod.TOK_THINK_CLOSE);
+                    try tok.encode("\n\n", false, out, &len);
+                }
+                if (content.len > 0) {
+                    try tok.encode(content, false, out, &len);
+                }
+                for (0..m.n_tool_calls) |tci| {
+                    if (tci == 0) {
+                        if (content.len > 0) try tok.encode("\n\n", false, out, &len);
+                    } else {
+                        try tok.encode("\n", false, out, &len);
+                    }
+                    const tc = req.tool_calls[m.tc_start + tci];
+                    try pushTok(out, &len, tok_mod.TOK_TOOL_CALL_OPEN);
+                    try tok.encode("\n<function=", false, out, &len);
+                    try tok.encode(tc.fn_name, false, out, &len);
+                    try tok.encode(">\n", false, out, &len);
+                    for (0..tc.n_params) |pi| {
+                        const kv = req.tool_params[tc.param_start + pi];
+                        try tok.encode("<parameter=", false, out, &len);
+                        try tok.encode(kv.key, false, out, &len);
+                        try tok.encode(">\n", false, out, &len);
+                        try tok.encode(kv.val, false, out, &len);
+                        try tok.encode("\n</parameter>\n", false, out, &len);
+                    }
+                    try tok.encode("</function>\n", false, out, &len);
+                    try pushTok(out, &len, tok_mod.TOK_TOOL_CALL_CLOSE);
+                }
+                try pushTok(out, &len, tok_mod.TOK_IM_END);
+                try tok.encode("\n", false, out, &len);
+            },
+            .raw => {
+                try tok.encode(m.content, true, out, &len);
+            },
+        }
+    }
+
+    // Generation prompt: <|im_start|>assistant\n<think>\n (or <think>\n\n</think>\n\n if no-think)
+    try pushTok(out, &len, tok_mod.TOK_IM_START);
+    try tok.encode("assistant\n", false, out, &len);
+    try pushTok(out, &len, tok_mod.TOK_THINK_OPEN);
+    try tok.encode("\n", false, out, &len);
+    marks.last_asst_think_pos = @intCast(len);
+    if (!enable_thinking) {
+        try tok.encode("\n", false, out, &len);
+        try pushTok(out, &len, tok_mod.TOK_THINK_CLOSE);
+        try tok.encode("\n\n", false, out, &len);
+    }
+
+    return len;
+}
+
+fn encodeJsonText(tok: *const Tokenizer, text: []const u8, out: []u32, len: *usize) !void {
+    const hex = "0123456789abcdef";
+    var start: usize = 0;
+    for (text, 0..) |b, i| {
+        if (b >= 32 and b != '\\' and b != '"') continue;
+        try tok.encode(text[start..i], false, out, len);
+        if (b < 32) {
+            try tok.encode(&.{ '\\', 'u', '0', '0', hex[b >> 4], hex[b & 15] }, false, out, len);
+        } else {
+            try tok.encode(&.{ '\\', b }, false, out, len);
+        }
+        start = i + 1;
+    }
+    try tok.encode(text[start..], false, out, len);
+}
+
+inline fn pushTok(out: []u32, len: *usize, t: u32) !void {
+    if (len.* >= out.len) return error.PromptTooLong;
+    out[len.*] = t;
+    len.* += 1;
+}
+
+// ============================================================================
+// Streaming Zero-Allocation <think> & <tool_call> State-Machine Parser
+// ============================================================================
 pub const StreamParser = struct {
     const State = enum(u8) {
         think,
@@ -20,8 +237,11 @@ pub const StreamParser = struct {
     tail_len: usize = 0,
     strip_lead_nl: bool = false,
     active_call: bool = false,
+    active_fn: bool = false,
     active_param: bool = false,
+    malformed: bool = false,
     completed: bool = false,
+    native_args: bool = false,
 
     pub fn init(start_in_think: bool) StreamParser {
         return .{
@@ -33,48 +253,64 @@ pub const StreamParser = struct {
         return tid == tok_mod.TOK_IM_END or tid == tok_mod.TOK_EOS_TEXT;
     }
 
+    pub fn finish(self: *const StreamParser, reason: wire.Stop) wire.Stop {
+        if (self.malformed or self.active_call) return .invalid_tool_call;
+        return if (self.completed) .tool_calls else reason;
+    }
+
     pub fn feedToken(
         self: *StreamParser,
-        tok: *const tok_mod.Tokenizer,
+        tok: *const Tokenizer,
         tid: u32,
-        frame_out: []u8,
-        frame_len: *usize,
+        ctx: *anyopaque,
+        emit: EmitFn,
     ) bool {
         if (isEos(tid)) {
-            self.flushParamTail(frame_out, frame_len);
+            self.flushParamTail(ctx, emit);
             self.utf8_buf.reset();
             return true;
         }
 
         switch (tid) {
             tok_mod.TOK_THINK_OPEN => {
+                if (self.active_call) self.malformed = true;
                 self.utf8_buf.reset();
                 self.state = .think;
                 return false;
             },
             tok_mod.TOK_THINK_CLOSE => {
+                if (self.active_call) self.malformed = true;
                 self.utf8_buf.reset();
                 self.state = .after_think_ws;
                 return false;
             },
             tok_mod.TOK_TOOL_CALL_OPEN => {
+                if (self.active_call) self.malformed = true;
                 self.utf8_buf.reset();
                 self.state = .tool_body;
                 self.tag_len = 0;
                 self.in_tag = false;
                 self.active_call = true;
+                self.active_fn = false;
+                self.active_param = false;
                 return false;
             },
             tok_mod.TOK_TOOL_CALL_CLOSE => {
-                self.flushParamTail(frame_out, frame_len);
+                self.flushParamTail(ctx, emit);
                 if (self.active_param) {
-                    emitFrame(frame_out, frame_len, .tool_param_end, "");
+                    if (!self.malformed) emit(ctx, .tool_param_end, "");
                     self.active_param = false;
                 }
                 if (self.active_call) {
-                    emitFrame(frame_out, frame_len, .tool_call_end, "");
+                    if (!self.active_fn) self.malformed = true;
+                    if (!self.malformed) {
+                        emit(ctx, .tool_call_end, "");
+                        self.completed = true;
+                    }
                     self.active_call = false;
-                    self.completed = true;
+                    self.active_fn = false;
+                } else {
+                    self.malformed = true;
                 }
                 self.utf8_buf.reset();
                 self.state = .text;
@@ -91,16 +327,17 @@ pub const StreamParser = struct {
         const bytes = self.utf8_buf.push(raw_bytes, &utf8_out);
         if (bytes.len == 0) return false;
 
-        self.feedBytes(bytes, frame_out, frame_len);
+        self.feedBytes(bytes, ctx, emit);
         return false;
     }
 
-    pub fn feedBytes(self: *StreamParser, bytes: []const u8, frame_out: []u8, frame_len: *usize) void {
+    pub fn feedBytes(self: *StreamParser, bytes: []const u8, ctx: *anyopaque, emit: EmitFn) void {
         var i: usize = 0;
         while (i < bytes.len) {
+            if (self.malformed) return;
             switch (self.state) {
                 .think => {
-                    emitFrame(frame_out, frame_len, .think_delta, bytes[i..]);
+                    emit(ctx, .think_delta, bytes[i..]);
                     return;
                 },
                 .after_think_ws => {
@@ -108,7 +345,7 @@ pub const StreamParser = struct {
                     if (i < bytes.len) self.state = .text;
                 },
                 .text => {
-                    emitFrame(frame_out, frame_len, .text_delta, bytes[i..]);
+                    emit(ctx, .text_delta, bytes[i..]);
                     return;
                 },
                 .tool_body => {
@@ -126,16 +363,21 @@ pub const StreamParser = struct {
                             if (std.mem.startsWith(u8, tag, "function=")) {
                                 const fn_name = tag["function=".len..];
                                 if (wire.validName(fn_name)) {
-                                    emitFrame(frame_out, frame_len, .tool_call_start, fn_name);
+                                    emit(ctx, .tool_call_start, fn_name);
+                                    self.active_fn = true;
+                                } else {
+                                    self.malformed = true;
                                 }
                             } else if (std.mem.startsWith(u8, tag, "parameter=")) {
                                 const p_name = tag["parameter=".len..];
-                                if (wire.validName(p_name)) {
-                                    emitFrame(frame_out, frame_len, .tool_param_start, p_name);
+                                if (self.active_fn and wire.validName(p_name)) {
+                                    emit(ctx, .tool_param_start, p_name);
                                     self.active_param = true;
                                     self.strip_lead_nl = true;
                                     self.tail_len = 0;
                                     self.state = .tool_param_val;
+                                } else {
+                                    self.malformed = true;
                                 }
                             }
                             self.tag_len = 0;
@@ -166,15 +408,15 @@ pub const StreamParser = struct {
                             prefix_len -= 1;
                         }
                         if (prefix_len > 0) {
-                            emitFrame(frame_out, frame_len, .tool_param_delta, self.tail_buf[0..prefix_len]);
+                            emit(ctx, .tool_param_delta, self.tail_buf[0..prefix_len]);
                         }
-                        emitFrame(frame_out, frame_len, .tool_param_end, "");
+                        emit(ctx, .tool_param_end, "");
                         self.active_param = false;
                         self.tail_len = 0;
                         self.state = .tool_body;
                     } else if (self.tail_len > 14) {
                         const flush_n = self.tail_len - 13;
-                        emitFrame(frame_out, frame_len, .tool_param_delta, self.tail_buf[0..flush_n]);
+                        emit(ctx, .tool_param_delta, self.tail_buf[0..flush_n]);
                         std.mem.copyForwards(u8, self.tail_buf[0..13], self.tail_buf[flush_n..self.tail_len]);
                         self.tail_len = 13;
                     }
@@ -183,42 +425,68 @@ pub const StreamParser = struct {
         }
     }
 
-    fn flushParamTail(self: *StreamParser, frame_out: []u8, frame_len: *usize) void {
+    fn flushParamTail(self: *StreamParser, ctx: *anyopaque, emit: EmitFn) void {
         if (self.state == .tool_param_val and self.tail_len > 0) {
-            emitFrame(frame_out, frame_len, .tool_param_delta, self.tail_buf[0..self.tail_len]);
+            if (!self.malformed) emit(ctx, .tool_param_delta, self.tail_buf[0..self.tail_len]);
             self.tail_len = 0;
         }
     }
 
-    fn emitFrame(out: []u8, out_len: *usize, kind: wire.FrameKind, payload: []const u8) void {
-        if (out_len.* + 4 + payload.len > out.len) return;
-        const p = out_len.*;
-        out[p] = @backingInt(kind);
-        out[p + 1] = 0;
-        std.mem.writeInt(u16, out[p + 2 ..][0..2], @intCast(payload.len), .little);
-        if (payload.len > 0) {
-            @memcpy(out[p + 4 .. p + 4 + payload.len], payload);
-        }
-        out_len.* = p + 4 + payload.len;
+    /// Convenience helper for WASM ring-buffer framing.
+    pub fn feedTokenToBuf(
+        self: *StreamParser,
+        tok: *const Tokenizer,
+        tid: u32,
+        frame_out: []u8,
+        frame_len: *usize,
+    ) bool {
+        const BufSink = struct {
+            out: []u8,
+            out_len: *usize,
+            fn emit(ctx: *anyopaque, kind: FrameKind, payload: []const u8) void {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                if (s.out_len.* + 4 + payload.len > s.out.len) return;
+                const p = s.out_len.*;
+                s.out[p] = @backingInt(kind);
+                s.out[p + 1] = 0;
+                std.mem.writeInt(u16, s.out[p + 2 ..][0..2], @intCast(payload.len), .little);
+                if (payload.len > 0) {
+                    @memcpy(s.out[p + 4 .. p + 4 + payload.len], payload);
+                }
+                s.out_len.* = p + 4 + payload.len;
+            }
+        };
+        var sink = BufSink{ .out = frame_out, .out_len = frame_len };
+        return self.feedToken(tok, tid, &sink, BufSink.emit);
     }
 };
 
 test "Bonsai StreamParser handles think and tool_call XML across chunk splits" {
+    const Sink = struct {
+        first_kind: ?FrameKind = null,
+        ended: bool = false,
+        fn emit(ctx: *anyopaque, kind: FrameKind, _: []const u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            if (s.first_kind == null) s.first_kind = kind;
+            if (kind == .tool_call_end) s.ended = true;
+        }
+    };
+    var sink: Sink = .{};
     var parser = StreamParser.init(true);
-    var out: [1024]u8 = undefined;
-    var flen: usize = 0;
-
-    parser.feedBytes("thinking step", &out, &flen);
-    try std.testing.expectEqual(@backingInt(wire.FrameKind.think_delta), out[0]);
-
     var dummy_tok: tok_mod.Tokenizer = .{};
-    _ = parser.feedToken(&dummy_tok, tok_mod.TOK_THINK_CLOSE, &out, &flen);
-    parser.feedBytes("\n\nHello", &out, &flen);
 
-    _ = parser.feedToken(&dummy_tok, tok_mod.TOK_TOOL_CALL_OPEN, &out, &flen);
-    parser.feedBytes("\n<func", &out, &flen);
-    parser.feedBytes("tion=bash>\n<parameter=command>\npython3 -c 'print(42)'\n</para", &out, &flen);
-    parser.feedBytes("meter>\n</function>\n", &out, &flen);
-    _ = parser.feedToken(&dummy_tok, tok_mod.TOK_TOOL_CALL_CLOSE, &out, &flen);
+    parser.feedBytes("thinking step", &sink, Sink.emit);
+    try std.testing.expectEqual(FrameKind.think_delta, sink.first_kind.?);
+
+    _ = parser.feedToken(&dummy_tok, tok_mod.TOK_THINK_CLOSE, &sink, Sink.emit);
+    parser.feedBytes("\n\nHello", &sink, Sink.emit);
+
+    _ = parser.feedToken(&dummy_tok, tok_mod.TOK_TOOL_CALL_OPEN, &sink, Sink.emit);
+    parser.feedBytes("\n<func", &sink, Sink.emit);
+    parser.feedBytes("tion=bash>\n<parameter=command>\npython3 -c 'print(42)'\n</para", &sink, Sink.emit);
+    parser.feedBytes("meter>\n</function>\n", &sink, Sink.emit);
+    _ = parser.feedToken(&dummy_tok, tok_mod.TOK_TOOL_CALL_CLOSE, &sink, Sink.emit);
     try std.testing.expect(parser.completed);
+    try std.testing.expect(sink.ended);
+    try std.testing.expectEqual(wire.Stop.tool_calls, parser.finish(.eos));
 }
