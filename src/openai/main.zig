@@ -21,6 +21,7 @@ const Config = struct {
     repeat_penalty_override: ?f32 = null,
     default_max_tokens: u32 = 4096,
     enable_thinking: bool = true,
+    reasoning_effort: ?wire.ReasoningEffort = null,
     spawn: bool = false,
     nanite_bin: []const u8 = "./zig-out/bin/nanite",
     max_seq: ?u32 = null,
@@ -216,15 +217,43 @@ fn handleChatCompletions(ctx: *BridgeCtx, req: *http.Server.Request, arena: Allo
         codec.getU32(root, "max_tokens") orelse ctx.cfg.default_max_tokens;
     const max_tokens: u32 = @min(@max(1, req_max_tok), @max(1, info.configured_ctx -| 1));
 
-    var thinking = ctx.cfg.enable_thinking;
+    const default_thinking_effort: wire.ReasoningEffort = if (info.wire_arch == 3) .xhigh else .medium;
+    var effort: wire.ReasoningEffort = if (!ctx.cfg.enable_thinking)
+        .none
+    else
+        ctx.cfg.reasoning_effort orelse default_thinking_effort;
+
+    if (root.get("reasoning_effort")) |re_val| {
+        if (re_val == .string) {
+            effort = wire.parseReasoningEffort(re_val.string) orelse {
+                return http_server.sendErrorJson(
+                    req,
+                    arena,
+                    .bad_request,
+                    "Invalid reasoning_effort (expected: none, low, medium, high, xhigh)",
+                    "invalid_request_error",
+                );
+            };
+        } else if (re_val != .null) {
+            return http_server.sendErrorJson(
+                req,
+                arena,
+                .bad_request,
+                "reasoning_effort must be a string",
+                "invalid_request_error",
+            );
+        }
+    }
     if (codec.getBool(root, "enable_thinking")) |et| {
-        thinking = et;
-    } else if (codec.getString(root, "reasoning_effort")) |re| {
-        if (std.ascii.eqlIgnoreCase(re, "none")) thinking = false;
+        if (!et) {
+            effort = .none;
+        } else if (effort == .none) {
+            const fallback = ctx.cfg.reasoning_effort orelse default_thinking_effort;
+            effort = if (fallback == .none) default_thinking_effort else fallback;
+        }
     }
 
-    const flags: u8 = wire.FLAG_EXTENDED_MESSAGES | wire.FLAG_NATIVE_ARGS |
-        (if (thinking) wire.FLAG_ENABLE_THINKING else 0);
+    const flags: u8 = wire.FLAG_EXTENDED_MESSAGES | wire.FLAG_NATIVE_ARGS | wire.reasoningFlags(effort);
 
     const built = codec.buildNnt1Payload(arena, root) catch |err| {
         const msg = try std.fmt.allocPrint(arena, "Failed to build NNT1 payload: {s}", .{@errorName(err)});
@@ -481,6 +510,12 @@ fn parseArgs(args: std.process.Args, gpa: Allocator) !Config {
             cfg.default_max_tokens = try std.fmt.parseUnsigned(u32, it.next() orelse return error.MissingArgValue, 10);
         } else if (std.mem.eql(u8, arg, "--no-thinking")) {
             cfg.enable_thinking = false;
+            cfg.reasoning_effort = .none;
+        } else if (std.mem.eql(u8, arg, "--reasoning-effort")) {
+            const val = it.next() orelse return error.MissingArgValue;
+            const parsed_effort = wire.parseReasoningEffort(val) orelse return error.InvalidReasoningEffort;
+            cfg.reasoning_effort = parsed_effort;
+            cfg.enable_thinking = parsed_effort != .none;
         } else if (std.mem.eql(u8, arg, "--spawn")) {
             cfg.spawn = true;
         } else if (std.mem.eql(u8, arg, "--nanite-bin")) {
@@ -512,6 +547,7 @@ fn printHelp() void {
         \\  --repeat-penalty <float> Override default repeat penalty (default: model-appropriate)
         \\  --max-tokens <u32>       Default max completion tokens (default: 4096)
         \\  --no-thinking            Disable thinking by default
+        \\  --reasoning-effort <lvl> Default reasoning effort: none|low|medium|high|xhigh
         \\  --spawn                  Spawn and manage `nanite serve` as a child process
         \\  --nanite-bin <path>      Path to nanite binary for --spawn (default: ./zig-out/bin/nanite)
         \\  --max-seq <u32>          --max-seq passed to nanite when using --spawn

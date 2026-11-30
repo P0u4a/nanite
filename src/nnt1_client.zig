@@ -132,13 +132,18 @@ pub fn countPromptTokens(io: Io, addr: net.IpAddress, payload: []const u8, flags
     const stream = try connect(io, addr);
     defer stream.close(io);
 
+    const clean_flags = if ((flags & wire.FLAG_REASONING_MASK) == wire.FLAG_INFO)
+        flags & ~wire.FLAG_INFO
+    else
+        flags;
+
     try sendRequest(io, stream, .{
         .payload = payload,
         .max_tokens = 0,
         .temp = 0.0,
         .repeat_penalty = 1.0,
         .top_k = 1,
-        .flags = (flags | wire.FLAG_COUNT_ONLY) & ~wire.FLAG_INFO,
+        .flags = clean_flags | wire.FLAG_COUNT_ONLY,
     });
 
     var rbuf: [512]u8 = undefined;
