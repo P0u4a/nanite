@@ -80,13 +80,19 @@ pub const Tokenizer = struct {
     pub fn initInPlace(self: *Tokenizer, model: *const gguf.MappedModel) void {
         assert(model.file_size > 0);
         assert(model.tokens_kv_off > 0);
-        self.gguf_buf = model.mmap_ptr[0..model.file_size];
+        self.initInPlaceSlice(model.mmap_ptr[0..model.file_size], model.tokens_kv_off, model.n_tokens);
+    }
+
+    pub fn initInPlaceSlice(self: *Tokenizer, gguf_buf: []const u8, tokens_kv_off: usize, n_tokens: u32) void {
+        assert(gguf_buf.len > 0);
+        assert(tokens_kv_off > 0);
+        self.gguf_buf = gguf_buf;
         for (&self.ascii_to_tok) |*slot| slot.* = EMPTY_ID;
         self.space_tok = EMPTY_ID;
         @memset(std.mem.asBytes(&self.hash_pairs), 0xFF); // tid == EMPTY_ID
 
-        var pos: usize = model.tokens_kv_off;
-        const n_toks: usize = @min(@as(usize, model.n_tokens), gguf.N_VOCAB_TOTAL);
+        var pos: usize = tokens_kv_off;
+        const n_toks: usize = @min(@as(usize, n_tokens), gguf.N_VOCAB_TOTAL);
 
         for (0..n_toks) |tid_usize| {
             if ((tid_usize & (ANCHOR_STRIDE - 1)) == 0) {

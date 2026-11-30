@@ -45,12 +45,13 @@ const CliConfig = struct {
     max_seq: u32 = 8192,
     max_slots: u32 = 64,
     client_prompt: []const u8 = "What is 2 + 2?",
+    reasoning_effort: wire.ReasoningEffort = if (arch.WIRE_ARCH == 3) .xhigh else .medium,
 };
 
 pub fn main(init: std.process.Init.Minimal) !void {
     const cfg = try parseCliArgs(init.args.vector);
     if (cfg.mode == .client) {
-        try runBinaryClient(cfg.port, cfg.client_prompt);
+        try runBinaryClient(cfg.port, cfg.client_prompt, cfg.reasoning_effort);
         return;
     }
 
@@ -118,6 +119,12 @@ fn parseCliArgs(argv: []const [*:0]const u8) !CliConfig {
                 i += 1;
                 cfg.max_slots = try std.fmt.parseUnsigned(u32, std.mem.span(argv[i]), 10);
             }
+        } else if (std.mem.eql(u8, arg, "--reasoning-effort") or std.mem.eql(u8, arg, "-r")) {
+            if (i + 1 >= argv.len) return error.MissingReasoningEffort;
+            i += 1;
+            cfg.reasoning_effort = wire.parseReasoningEffort(std.mem.span(argv[i])) orelse return error.InvalidReasoningEffort;
+        } else if (std.mem.eql(u8, arg, "--no-thinking")) {
+            cfg.reasoning_effort = .none;
         } else if (arg.len > 0 and arg[0] != '-' and cfg.mode == .client) {
             cfg.client_prompt = arg;
         } else return error.UnknownArgument;
@@ -743,7 +750,7 @@ fn handleNnt1Request(fd: c.fd_t) bool {
     };
     const payload = Workspace.take(u8, &bytes, n);
     if (!readBefore(fd, payload, deadline)) return false;
-    if (hdr.flags & (~wire.KNOWN_FLAGS | wire.FLAG_INFO) != 0) {
+    if (!wire.validRequestFlags(hdr.flags)) {
         em.emitError(error.InvalidFlags);
         return !em.write_failed;
     }
@@ -1021,7 +1028,7 @@ fn runBenchTurn3(em3: *ConsoleEmitter) !proto.DoneStats {
     return executeRequest(&g_slab.parsed_req, em3, ConsoleEmitter.emit, null, null);
 }
 
-fn runBinaryClient(port: u16, prompt: []const u8) !void {
+fn runBinaryClient(port: u16, prompt: []const u8, effort: wire.ReasoningEffort) !void {
     const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
     if (fd < 0) return error.SocketFailed;
     defer _ = c.close(fd);
@@ -1044,7 +1051,7 @@ fn runBinaryClient(port: u16, prompt: []const u8) !void {
         .temp = 0.0,
         .repeat_penalty = 1.05,
         .top_k = 1,
-        .flags = proto.FLAG_ENABLE_THINKING,
+        .flags = wire.reasoningFlags(effort),
         .n_msgs = 1,
     };
     @memcpy(pbuf[0..24], std.mem.asBytes(&hdr));
@@ -1528,7 +1535,7 @@ fn runBatchedServer(port: u16, max_slots_opt: u32) !void {
                 }
                 if (st == .pending) continue;
 
-                if (cl.hdr.flags & (~wire.KNOWN_FLAGS | wire.FLAG_INFO) != 0) {
+                if (!wire.validRequestFlags(cl.hdr.flags)) {
                     cl.emitter.emitError(error.InvalidFlags);
                     cl.finishToIdle(now);
                     continue;

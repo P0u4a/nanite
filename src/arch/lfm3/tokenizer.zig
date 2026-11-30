@@ -62,16 +62,21 @@ pub const Tokenizer = struct {
     hash_slots: [HASH_SLOTS][3]u8,
 
     pub fn initInPlace(self: *Tokenizer, model: *const gguf.MappedModel) void {
-        self.gguf_buf = model.mmap_ptr[0..model.file_size];
+        self.initInPlaceSlice(model.mmap_ptr[0..model.file_size], model.tokens_kv_off, model.n_tokens);
+    }
+
+    pub fn initInPlaceSlice(self: *Tokenizer, gguf_buf: []const u8, tokens_kv_off: usize, n_tokens: u32) void {
+        self.gguf_buf = gguf_buf;
         self.buildGpt2ByteMap();
         @memset(std.mem.asBytes(&self.byte_to_tok), 0xFF);
         for (&self.byte_to_tok) |*slot| slot.* = EMPTY_ID;
         @memset(std.mem.asBytes(&self.hash_slots), 0xFF); // unpacked tid == 0x1FFFF == EMPTY_ID
 
-        var pos: usize = model.tokens_kv_off;
+        var pos: usize = tokens_kv_off;
         var decoded_tmp: [256]u8 = undefined;
+        const limit: usize = @min(@as(usize, n_tokens), gguf.N_VOCAB_NORMAL);
 
-        for (0..gguf.N_VOCAB_NORMAL) |tid_usize| {
+        for (0..limit) |tid_usize| {
             if ((tid_usize & (ANCHOR_STRIDE - 1)) == 0) {
                 self.anchor_off[tid_usize / ANCHOR_STRIDE] = @intCast(pos);
             }

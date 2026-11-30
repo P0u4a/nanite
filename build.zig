@@ -146,7 +146,7 @@ pub fn build(b: *std.Build) void {
     codec_test_mod.addImport("wire", wire);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = codec_test_mod })).step);
 
-    // WebGPU / WASM control-plane target (Ternary Bonsai 2.5 / Qwen3.5)
+    // Generic WebGPU / WASM runtime-dispatch control-plane target (gemma4 + lfm3 + bonsai)
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,
@@ -166,6 +166,20 @@ pub fn build(b: *std.Build) void {
         .target = wasm_target,
         .optimize = optimize,
     });
+    const wasm_gemma4 = b.createModule(.{
+        .root_source_file = b.path("src/arch/gemma4/arch.zig"),
+        .target = wasm_target,
+        .optimize = optimize,
+    });
+    wasm_gemma4.addImport("gguf_common", wasm_gguf_common);
+    wasm_gemma4.addImport("wire", wasm_wire);
+    const wasm_lfm3 = b.createModule(.{
+        .root_source_file = b.path("src/arch/lfm3/arch.zig"),
+        .target = wasm_target,
+        .optimize = optimize,
+    });
+    wasm_lfm3.addImport("gguf_common", wasm_gguf_common);
+    wasm_lfm3.addImport("wire", wasm_wire);
     const wasm_bonsai = b.createModule(.{
         .root_source_file = b.path("src/arch/bonsai/arch.zig"),
         .target = wasm_target,
@@ -181,12 +195,15 @@ pub fn build(b: *std.Build) void {
         .single_threaded = true,
         .strip = optimize != .debug,
     });
+    wasm_root.addImport("gguf_common", wasm_gguf_common);
+    wasm_root.addImport("gemma4", wasm_gemma4);
+    wasm_root.addImport("lfm3", wasm_lfm3);
     wasm_root.addImport("bonsai", wasm_bonsai);
     wasm_root.addImport("prefix", wasm_prefix);
     wasm_root.addImport("wire", wasm_wire);
 
     const wasm_exe = b.addExecutable(.{
-        .name = "nanite_bonsai",
+        .name = "nanite",
         .root_module = wasm_root,
     });
     wasm_exe.entry = .disabled;
@@ -198,10 +215,10 @@ pub fn build(b: *std.Build) void {
     const install_wasm = b.addInstallArtifact(wasm_exe, .{
         .dest_dir = .{ .override = .{ .custom = "wasm" } },
     });
-    const wasm_step = b.step("wasm", "Build Nanite WebGPU/WASM control-plane binary (zig-out/wasm/nanite_bonsai.wasm)");
+    const wasm_step = b.step("wasm", "Build generic Nanite WebGPU/WASM control-plane binary (zig-out/wasm/nanite.wasm)");
     wasm_step.dependOn(&install_wasm.step);
 
-    // Host unit tests for bonsai protocol & wasm ABI helpers
+    // Host unit tests for bonsai protocol & generic wasm runtime dispatch
     const bonsai_proto_test = b.createModule(.{
         .root_source_file = b.path("src/arch/bonsai/protocol.zig"),
         .target = target,
@@ -210,6 +227,28 @@ pub fn build(b: *std.Build) void {
     bonsai_proto_test.addImport("wire", wire);
     bonsai_proto_test.addImport("gguf_common", gguf_common);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = bonsai_proto_test })).step);
+
+    const gemma4_host_arch = b.createModule(.{
+        .root_source_file = b.path("src/arch/gemma4/arch.zig"),
+        .target = target,
+        .optimize = .debug,
+        .link_libc = true,
+    });
+    gemma4_host_arch.addImport("gguf_common", gguf_common);
+    gemma4_host_arch.addImport("wire", wire);
+    gemma4_host_arch.addImport("prefix", prefix);
+    gemma4_host_arch.addImport("metal4_common", metal4_common);
+
+    const lfm3_host_arch = b.createModule(.{
+        .root_source_file = b.path("src/arch/lfm3/arch.zig"),
+        .target = target,
+        .optimize = .debug,
+        .link_libc = true,
+    });
+    lfm3_host_arch.addImport("gguf_common", gguf_common);
+    lfm3_host_arch.addImport("wire", wire);
+    lfm3_host_arch.addImport("prefix", prefix);
+    lfm3_host_arch.addImport("metal4_common", metal4_common);
 
     const bonsai_host_arch = b.createModule(.{
         .root_source_file = b.path("src/arch/bonsai/arch.zig"),
@@ -227,6 +266,9 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = .debug,
     });
+    wasm_host_test.addImport("gguf_common", gguf_common);
+    wasm_host_test.addImport("gemma4", gemma4_host_arch);
+    wasm_host_test.addImport("lfm3", lfm3_host_arch);
     wasm_host_test.addImport("bonsai", bonsai_host_arch);
     wasm_host_test.addImport("prefix", prefix);
     wasm_host_test.addImport("wire", wire);

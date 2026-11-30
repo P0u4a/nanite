@@ -12,11 +12,65 @@ pub const FLAG_COUNT_ONLY: u8 = 1 << 3;
 pub const FLAG_EXTENDED_MESSAGES: u8 = 1 << 4;
 pub const FLAG_NATIVE_ARGS: u8 = 1 << 5;
 pub const FLAG_INFO: u8 = 1 << 6;
-pub const KNOWN_FLAGS: u8 = 0x7f;
+/// Bits 7..6 encode reasoning effort when `FLAG_ENABLE_THINKING` is set:
+///   0b00 (0x00): medium (backwards-compatible default)
+///   0b01 (0x40): FLAG_INFO (standalone info probe only; rejected on normal requests)
+///   0b10 (0x80): low
+///   0b11 (0xC0): xhigh
+pub const FLAG_REASONING_LOW: u8 = 1 << 7;
+pub const FLAG_REASONING_XHIGH: u8 = (1 << 7) | (1 << 6);
+pub const FLAG_REASONING_MASK: u8 = 0xC0;
+pub const KNOWN_FLAGS: u8 = 0xff;
 pub const MAX_MESSAGES: usize = 8192;
 pub const MAX_TOOLS: usize = 256;
 pub const MAX_CALLS: usize = 8192;
 pub const MAX_PARAMS: usize = 32768;
+
+pub const ReasoningEffort = enum(u8) {
+    none = 0,
+    low = 1,
+    medium = 2,
+    xhigh = 3,
+};
+
+/// Returns true if `flags` is valid for a normal (non-INFO) NNT1 request.
+/// Bit pattern `0b01` in bits 7..6 (`FLAG_INFO`) is reserved strictly for
+/// standalone info probes (`flags == FLAG_INFO`, `payload_bytes == 0`, `n_msgs == 0`).
+pub fn validRequestFlags(flags: u8) bool {
+    return (flags & FLAG_REASONING_MASK) != FLAG_INFO;
+}
+
+/// Decodes the effective reasoning effort from NNT1 request flags.
+/// When `FLAG_ENABLE_THINKING` is unset, effort is always `.none`.
+pub fn reasoningEffort(flags: u8) ReasoningEffort {
+    if ((flags & FLAG_ENABLE_THINKING) == 0) return .none;
+    return switch (flags & FLAG_REASONING_MASK) {
+        FLAG_REASONING_LOW => .low,
+        FLAG_REASONING_XHIGH => .xhigh,
+        else => .medium,
+    };
+}
+
+/// Encodes a `ReasoningEffort` into NNT1 header flag bits (`FLAG_ENABLE_THINKING` + bits 7..6).
+pub fn reasoningFlags(effort: ReasoningEffort) u8 {
+    return switch (effort) {
+        .none => 0,
+        .low => FLAG_ENABLE_THINKING | FLAG_REASONING_LOW,
+        .medium => FLAG_ENABLE_THINKING,
+        .xhigh => FLAG_ENABLE_THINKING | FLAG_REASONING_XHIGH,
+    };
+}
+
+/// Parses a CLI or OpenAI JSON `reasoning_effort` value.
+/// Supports Bonsai native levels (`none`, `low`, `medium`, `xhigh`) and
+/// OpenAI-style aliases (`off` -> `none`, `minimal` -> `low`, `med` -> `medium`, `high` -> `xhigh`).
+pub fn parseReasoningEffort(s: []const u8) ?ReasoningEffort {
+    if (std.ascii.eqlIgnoreCase(s, "none") or std.ascii.eqlIgnoreCase(s, "off")) return .none;
+    if (std.ascii.eqlIgnoreCase(s, "low") or std.ascii.eqlIgnoreCase(s, "minimal")) return .low;
+    if (std.ascii.eqlIgnoreCase(s, "medium") or std.ascii.eqlIgnoreCase(s, "med")) return .medium;
+    if (std.ascii.eqlIgnoreCase(s, "xhigh") or std.ascii.eqlIgnoreCase(s, "high")) return .xhigh;
+    return null;
+}
 
 pub const Stop = enum(u32) { eos = 0, length = 1, tool_calls = 2, invalid_tool_call = 3, counted = 4 };
 
@@ -362,4 +416,35 @@ test "extended tool result references associate out of order and reject duplicat
     payload[payload.len - 10] = 2;
     try std.testing.expectError(error.DuplicateToolResult, ParsedRequest.parseZeroCopy(hdr, &payload, &out));
     try std.testing.expectError(error.TruncatedPayload, ParsedRequest.parseZeroCopy(hdr, payload[0 .. payload.len - 1], &out));
+}
+
+test "reasoning effort flags round-trip without colliding with FLAG_INFO" {
+    const efforts = [_]ReasoningEffort{ .none, .low, .medium, .xhigh };
+    for (efforts) |e| {
+        const f = reasoningFlags(e);
+        try std.testing.expect(validRequestFlags(f));
+        try std.testing.expect(validRequestFlags(f | FLAG_EXTENDED_MESSAGES | FLAG_NATIVE_ARGS | FLAG_PRESERVE_THINKING));
+        try std.testing.expectEqual(e, reasoningEffort(f));
+        try std.testing.expectEqual(e, reasoningEffort(f | FLAG_EXTENDED_MESSAGES | FLAG_COUNT_ONLY));
+    }
+
+    // Standalone FLAG_INFO (bits 7..6 == 0b01) is rejected on normal requests.
+    try std.testing.expect(!validRequestFlags(FLAG_INFO));
+    try std.testing.expect(!validRequestFlags(FLAG_INFO | FLAG_ENABLE_THINKING));
+    try std.testing.expect(!validRequestFlags(FLAG_INFO | FLAG_EXTENDED_MESSAGES));
+
+    // Disabling FLAG_ENABLE_THINKING forces .none regardless of bits 7..6.
+    try std.testing.expectEqual(ReasoningEffort.none, reasoningEffort(FLAG_REASONING_LOW));
+    try std.testing.expectEqual(ReasoningEffort.none, reasoningEffort(FLAG_REASONING_XHIGH));
+
+    // String parsing (native Bonsai levels + OpenAI aliases).
+    try std.testing.expectEqual(ReasoningEffort.none, parseReasoningEffort("none").?);
+    try std.testing.expectEqual(ReasoningEffort.none, parseReasoningEffort("OFF").?);
+    try std.testing.expectEqual(ReasoningEffort.low, parseReasoningEffort("low").?);
+    try std.testing.expectEqual(ReasoningEffort.low, parseReasoningEffort("minimal").?);
+    try std.testing.expectEqual(ReasoningEffort.medium, parseReasoningEffort("medium").?);
+    try std.testing.expectEqual(ReasoningEffort.medium, parseReasoningEffort("Med").?);
+    try std.testing.expectEqual(ReasoningEffort.xhigh, parseReasoningEffort("xhigh").?);
+    try std.testing.expectEqual(ReasoningEffort.xhigh, parseReasoningEffort("HIGH").?);
+    try std.testing.expect(parseReasoningEffort("ultra") == null);
 }

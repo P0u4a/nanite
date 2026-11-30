@@ -1,7 +1,9 @@
+const builtin = @import("builtin");
+
 pub const gguf = @import("gguf.zig");
 pub const tokenizer = @import("tokenizer.zig");
 pub const protocol = @import("protocol.zig");
-pub const metal4 = @import("metal4.zig");
+pub const metal4 = if (builtin.cpu.arch == .wasm32) struct {} else @import("metal4.zig");
 
 pub const WIRE_ARCH: u32 = 2;
 pub const SUPPORTS_BATCHING: bool = true;
