@@ -7,6 +7,11 @@ pub const MAGIC = wire.MAGIC;
 pub const FLAG_ENABLE_THINKING = wire.FLAG_ENABLE_THINKING;
 pub const FLAG_PRESERVE_THINKING = wire.FLAG_PRESERVE_THINKING;
 pub const FLAG_RESET_CACHE = wire.FLAG_RESET_CACHE;
+pub const FLAG_REASONING_LOW = wire.FLAG_REASONING_LOW;
+pub const FLAG_REASONING_XHIGH = wire.FLAG_REASONING_XHIGH;
+pub const ReasoningEffort = wire.ReasoningEffort;
+pub const reasoningEffort = wire.reasoningEffort;
+pub const reasoningFlags = wire.reasoningFlags;
 pub const Role = wire.Role;
 pub const RequestHeader = wire.RequestHeader;
 pub const FrameKind = wire.FrameKind;
@@ -21,8 +26,22 @@ pub const EmitFn = wire.EmitFn;
 
 // ============================================================================
 // Native Ternary-Bonsai-2.5 (Qwen3.5/3.8) Chat Template Renderer
-// Matches the GGUF Jinja template token-for-token (medium reasoning effort).
+// Matches the GGUF Jinja template token-for-token across all reasoning efforts
+// (`none`, `low`, `medium`, `xhigh`).
 // ============================================================================
+
+pub const REASONING_XHIGH =
+    "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+pub const REASONING_LOW =
+    "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
+
+pub fn reasoningInstructions(effort: ReasoningEffort) []const u8 {
+    return switch (effort) {
+        .xhigh => REASONING_XHIGH,
+        .low => REASONING_LOW,
+        .medium, .none => "",
+    };
+}
 
 const TOOL_HEADER = "# Tools\n\nYou have access to the following functions:\n\n<tools>";
 const TOOL_FOOTER =
@@ -50,8 +69,10 @@ pub fn renderChatTokens(
         return len;
     }
 
-    const enable_thinking = (req.hdr.flags & FLAG_ENABLE_THINKING) != 0;
+    const effort = wire.reasoningEffort(req.hdr.flags);
+    const enable_thinking = effort != .none;
     const preserve_thinking = (req.hdr.flags & FLAG_PRESERVE_THINKING) != 0;
+    const reasoning_instr = reasoningInstructions(effort);
 
     var msg_start: usize = 0;
     const has_sys_msg = (req.n_msgs > 0 and req.msgs[0].role == .system);
@@ -61,6 +82,10 @@ pub fn renderChatTokens(
     if (req.n_tools > 0) {
         try pushTok(out, &len, tok_mod.TOK_IM_START);
         try tok.encode("system\n", false, out, &len);
+        if (reasoning_instr.len > 0) {
+            try tok.encode(reasoning_instr, false, out, &len);
+            try tok.encode("\n\n", false, out, &len);
+        }
         try tok.encode(TOOL_HEADER, false, out, &len);
         for (0..req.n_tools) |ti| {
             const t = req.tools[ti];
@@ -82,10 +107,18 @@ pub fn renderChatTokens(
         try pushTok(out, &len, tok_mod.TOK_IM_END);
         try tok.encode("\n", false, out, &len);
         marks.system_end_pos = @intCast(len);
-    } else if (sys_text.len > 0) {
+    } else if (sys_text.len > 0 or reasoning_instr.len > 0) {
         try pushTok(out, &len, tok_mod.TOK_IM_START);
         try tok.encode("system\n", false, out, &len);
-        try tok.encode(sys_text, false, out, &len);
+        if (reasoning_instr.len > 0) {
+            try tok.encode(reasoning_instr, false, out, &len);
+            if (sys_text.len > 0) {
+                try tok.encode("\n\n", false, out, &len);
+                try tok.encode(sys_text, false, out, &len);
+            }
+        } else {
+            try tok.encode(sys_text, false, out, &len);
+        }
         try pushTok(out, &len, tok_mod.TOK_IM_END);
         try tok.encode("\n", false, out, &len);
         marks.system_end_pos = @intCast(len);
@@ -489,4 +522,106 @@ test "Bonsai StreamParser handles think and tool_call XML across chunk splits" {
     try std.testing.expect(parser.completed);
     try std.testing.expect(sink.ended);
     try std.testing.expectEqual(wire.Stop.tool_calls, parser.finish(.eos));
+}
+
+fn decodeSyntheticTokens(toks: []const u32, buf: []u8) []const u8 {
+    var pos: usize = 0;
+    for (toks) |tid| {
+        if (tid < 256) {
+            buf[pos] = @intCast(tid);
+            pos += 1;
+        } else {
+            for (tok_mod.SPECIAL_TOKENS) |sp| {
+                if (sp.id == tid) {
+                    @memcpy(buf[pos .. pos + sp.text.len], sp.text);
+                    pos += sp.text.len;
+                    break;
+                }
+            }
+        }
+    }
+    return buf[0..pos];
+}
+
+test "Bonsai renderChatTokens matches GGUF template across all reasoning efforts" {
+    var tok: tok_mod.Tokenizer = .{};
+    for (0..256) |b| tok.byte_to_tok[b] = @intCast(b);
+
+    var tok_out: [8192]u32 = undefined;
+    var text_buf: [8192]u8 = undefined;
+    var marks: TemplateMarks = .{};
+
+    // 1. User-only message across none / low / medium / xhigh
+    var user_only = [_]MessageView{.{
+        .role = .user,
+        .content = "Hi",
+        .thinking = "",
+        .tc_start = 0,
+        .n_tool_calls = 0,
+    }};
+    var req: ParsedRequest = .{
+        .hdr = .{ .magic = MAGIC, .payload_bytes = 0, .max_tokens = 16, .temp = 0, .repeat_penalty = 1, .top_k = 1, .flags = 0, .n_msgs = 1 },
+        .msgs = &user_only,
+        .n_msgs = 1,
+    };
+
+    req.hdr.flags = reasoningFlags(.none);
+    var n = try renderChatTokens(&tok, &req, &tok_out, &marks);
+    try std.testing.expectEqual(@as(u32, 0), marks.system_end_pos);
+    try std.testing.expectEqualStrings(
+        "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        decodeSyntheticTokens(tok_out[0..n], &text_buf),
+    );
+
+    req.hdr.flags = reasoningFlags(.medium);
+    n = try renderChatTokens(&tok, &req, &tok_out, &marks);
+    try std.testing.expectEqual(@as(u32, 0), marks.system_end_pos);
+    try std.testing.expectEqualStrings(
+        "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n",
+        decodeSyntheticTokens(tok_out[0..n], &text_buf),
+    );
+
+    req.hdr.flags = reasoningFlags(.low);
+    n = try renderChatTokens(&tok, &req, &tok_out, &marks);
+    try std.testing.expect(marks.system_end_pos > 0);
+    try std.testing.expectEqualStrings(
+        "<|im_start|>system\n" ++ REASONING_LOW ++ "<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n",
+        decodeSyntheticTokens(tok_out[0..n], &text_buf),
+    );
+
+    req.hdr.flags = reasoningFlags(.xhigh);
+    n = try renderChatTokens(&tok, &req, &tok_out, &marks);
+    try std.testing.expect(marks.system_end_pos > 0);
+    try std.testing.expectEqualStrings(
+        "<|im_start|>system\n" ++ REASONING_XHIGH ++ "<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n",
+        decodeSyntheticTokens(tok_out[0..n], &text_buf),
+    );
+
+    // 2. System + User with xhigh prepends instruction + "\n\n" + system prompt
+    var sys_user = [_]MessageView{
+        .{ .role = .system, .content = "Be concise.", .thinking = "", .tc_start = 0, .n_tool_calls = 0 },
+        .{ .role = .user, .content = "Hi", .thinking = "", .tc_start = 0, .n_tool_calls = 0 },
+    };
+    req.msgs = &sys_user;
+    req.n_msgs = 2;
+    req.hdr.flags = reasoningFlags(.xhigh);
+    n = try renderChatTokens(&tok, &req, &tok_out, &marks);
+    try std.testing.expectEqualStrings(
+        "<|im_start|>system\n" ++ REASONING_XHIGH ++ "\n\nBe concise.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n",
+        decodeSyntheticTokens(tok_out[0..n], &text_buf),
+    );
+
+    // 3. Tools + System + User with low places reasoning instruction BEFORE "# Tools" and system AFTER TOOL_FOOTER
+    var tools = [_]ToolSpec{.{
+        .name = "ping",
+        .description = "Ping host",
+        .params_schema_json = "{\"type\": \"object\", \"properties\": {}}",
+    }};
+    req.tools = &tools;
+    req.n_tools = 1;
+    req.hdr.flags = reasoningFlags(.low);
+    n = try renderChatTokens(&tok, &req, &tok_out, &marks);
+    const rendered_tools = decodeSyntheticTokens(tok_out[0..n], &text_buf);
+    try std.testing.expect(std.mem.startsWith(u8, rendered_tools, "<|im_start|>system\n" ++ REASONING_LOW ++ "\n\n" ++ TOOL_HEADER));
+    try std.testing.expect(std.mem.indexOf(u8, rendered_tools, "</IMPORTANT>\n\nBe concise.<|im_end|>\n") != null);
 }
