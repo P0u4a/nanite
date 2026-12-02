@@ -6,6 +6,7 @@ Nanite is a fast and tiny inference server for running local models with as litt
 
 - Gemma 4 E4B
 - LFM 3 1.7B
+- Bonsai 2.5 27B
 
 ## Performance
 
